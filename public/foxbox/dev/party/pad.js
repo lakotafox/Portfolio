@@ -1433,35 +1433,65 @@ function syncTennis() {
 var minigolfPad = null; // var: onMessage / renderStatus may run before this line during start-up
 var minigolfLoad = null;
 var minigolfInbox = [];
+var minigolfFails = 0; // failed loads of the module (a network blip, a stale cache): retried with a fresh URL, like kart's
+var minigolfRetryAt = 0;
 function minigolfGameMsg(msg) {
   if (mode.id !== "minigolf" || !msg.m || typeof msg.m !== "object") return false;
   if (minigolfPad) minigolfPad.onMessage(msg.m);
   else {
     minigolfInbox.push(msg.m);
-    if (minigolfInbox.length > 16) minigolfInbox.shift();
+    if (minigolfInbox.length > 32) minigolfInbox.shift();
   }
   return true;
 }
+function loadMinigolfPad() {
+  // a failed import() is remembered for its URL: a retry needs a fresh one
+  const url = minigolfFails ? `./minigolf/minigolf-pad.js?retry=${Date.now()}` : "./minigolf/minigolf-pad.js";
+  minigolfLoad = import(url)
+    .then((m) => {
+      minigolfPad = m.createMinigolfPad($("minigolf"), {
+        send: (m2) => sendRaw({ t: "game", m: m2 }),
+        me: () => ({ id: me.id, name: me.name }),
+      });
+      for (const msg of minigolfInbox.splice(0)) minigolfPad.onMessage(msg);
+      renderStatus();
+    })
+    .catch((e) => {
+      minigolfFails++;
+      console.warn(`[foxbox] mini golf controller didn't load (try ${minigolfFails})`, e);
+      minigolfRetryAt = Date.now() + Math.min(8000, 1500 * minigolfFails);
+      minigolfLoad = null; // renderStatus (every message, every 0.5 s in the lobby) tries again after minigolfRetryAt
+      renderStatus();
+    });
+}
 function syncMinigolf() {
   const golf = mode.id === "minigolf";
-  if (golf && !minigolfLoad) {
-    minigolfLoad = import("./minigolf/minigolf-pad.js")
-      .then((m) => {
-        minigolfPad = m.createMinigolfPad($("minigolf"), {
-          send: (m2) => sendRaw({ t: "game", m: m2 }),
-          me: () => ({ id: me.id, name: me.name }),
-        });
-        for (const msg of minigolfInbox.splice(0)) minigolfPad.onMessage(msg);
-        renderStatus();
-      })
-      .catch((e) => console.warn("[foxbox] mini golf controller didn't load", e));
-  }
+  if (golf && !minigolfPad && !minigolfLoad && Date.now() >= minigolfRetryAt) loadMinigolfPad();
   const st = lastStatus && lastStatus.state;
   const connected = !!(ws && ws.readyState === 1 && hostUp && !replaced);
-  const on = golf && connected && curScreen === "pad-screen" && (st === "countdown" || st === "playing");
+  const round = golf && connected && curScreen === "pad-screen" && (st === "countdown" || st === "playing");
+  // only cover the screen with #minigolf once the module is there: an empty #minigolf was a black phone (iPhones and
+  // iPads, Nov 24) while the module loaded or after it failed; until then pad.js's status says so, with RELOAD
+  const on = round && !!minigolfPad;
   $("pad-screen").classList.toggle("minigolf", on);
   $("minigolf").hidden = !on;
-  if (golf) $("bonk-wrap").hidden = on;
+  if (golf) $("bonk-wrap").hidden = round;
+  const waiting = round && !minigolfPad;
+  let reload = $("minigolf-reload");
+  if (waiting && minigolfFails > 0 && !reload) {
+    reload = document.createElement("button");
+    reload.id = "minigolf-reload";
+    reload.type = "button";
+    reload.dataset.test = "minigolf-reload";
+    reload.textContent = "RELOAD";
+    reload.onclick = () => location.reload();
+    $("status").appendChild(reload);
+  }
+  if (reload) reload.hidden = !(waiting && minigolfFails > 0);
+  if (waiting) {
+    $("status-big").textContent = minigolfFails ? "Mini golf didn't load" : "Loading mini golf…";
+    $("status-small").textContent = minigolfFails ? "Trying again… or tap RELOAD" : "";
+  }
   if (minigolfPad) minigolfPad.show(on);
 }
 // ── end MINIGOLF ──
