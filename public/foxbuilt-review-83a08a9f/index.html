@@ -123,6 +123,25 @@ aside{display:none}
 #bar button{background:#1B2742;color:#F5F1E8;border:1px solid #2A3A5C;border-radius:10px;padding:8px 14px;font:inherit;cursor:pointer}
 #notes{position:fixed;left:50%;bottom:56px;transform:translateX(-50%);width:min(900px,92vw);max-height:40vh;overflow:auto;background:#F5F1E8;color:#0E1726;border-radius:14px;padding:16px 20px;font:17px/1.45 Geist,Arial,sans-serif;box-shadow:0 10px 40px #0008;display:none;z-index:6}
 #notes.show{display:block}
+#cl{position:fixed;top:0;right:0;bottom:0;width:min(420px,100vw);background:#F5F1E8;color:#0E1726;z-index:8;display:none;flex-direction:column;box-shadow:-10px 0 40px #0008;font:16px/1.45 Geist,Arial,sans-serif}
+#cl.show{display:flex}
+#cl header{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;border-bottom:1px solid #d9d2c3;font-weight:700}
+#cl header button{background:none;border:0;font:700 22px Geist,Arial;cursor:pointer;color:#0E1726}
+#cl .tabs{display:flex;gap:6px;padding:10px 16px 0}
+#cl .tabs button{border:1px solid #cfc6b4;background:#fff;border-radius:20px;padding:5px 12px;font:600 14px Geist,Arial;cursor:pointer;color:#0E1726}
+#cl .tabs button.on{background:#0E1726;color:#F5F1E8;border-color:#0E1726}
+#list{flex:1;overflow:auto;padding:12px 16px;display:flex;flex-direction:column;gap:10px}
+.c{background:#fff;border-radius:12px;padding:10px 12px;border-left:4px solid #FF6B5E}
+.c.claude{border-left-color:#6FA8FF;background:#EEF4FF}
+.c .m{font-size:12px;color:#6b6457;margin-bottom:4px;display:flex;justify-content:space-between;gap:8px}
+.c .m a{color:#6FA8FF;cursor:pointer}
+.c .x{background:none;border:0;color:#9a9284;cursor:pointer;font-size:12px}
+.empty{color:#6b6457;font-size:15px}
+#cl form{padding:12px 16px 16px;border-top:1px solid #d9d2c3;display:flex;flex-direction:column;gap:8px}
+#cl textarea{width:100%;box-sizing:border-box;min-height:90px;border:1px solid #cfc6b4;border-radius:10px;padding:10px;font:16px/1.4 Geist,Arial,sans-serif;resize:vertical}
+#cl form button{align-self:flex-end;background:#B8322A;color:#fff;border:0;border-radius:10px;padding:10px 18px;font:700 15px Geist,Arial;cursor:pointer}
+#msg{font-size:13px;color:#B8322A;min-height:1em}
+#cbtn b{display:inline-block;min-width:18px;margin-left:6px;padding:0 5px;border-radius:9px;background:#FF6B5E;color:#0E1726;font-size:12px;line-height:18px}
 </style></head><body>
 <div id="stage"><div id="deck">
 <section id="cover" class="cover-slide" data-transition="fade">
@@ -319,14 +338,18 @@ aside{display:none}
 
 </div></div>
 <div id="notes"></div>
-<div id="bar"><button id="prev" aria-label="Previous slide">&#8592;</button><span id="count"></span><button id="next" aria-label="Next slide">&#8594;</button><button id="nbtn">Notes</button><button id="fs">Full screen</button></div>
+<div id="cl" role="dialog" aria-label="Notes for Claude"><header><span id="clt">Notes for Claude</span><button id="clx" aria-label="Close">&times;</button></header>
+<div class="tabs"><button id="tThis" class="on">This slide</button><button id="tAll">All notes</button></div>
+<div id="list"></div>
+<form id="f"><textarea id="t" placeholder="What should change on this slide?"></textarea><div id="msg"></div><button>Send note</button></form></div>
+<div id="bar"><button id="prev" aria-label="Previous slide">&#8592;</button><span id="count"></span><button id="next" aria-label="Next slide">&#8594;</button><button id="nbtn">Talking points</button><button id="cbtn">Notes for Claude</button><button id="fs">Full screen</button></div>
 <script>
 const S=[...document.querySelectorAll('#deck>section')],deck=document.getElementById('deck'),notes=document.getElementById('notes');
 let i=0;
 function fit(){const k=Math.min(innerWidth/1920,(innerHeight-56)/1080);deck.style.transform='scale('+k+')';deck.parentElement.style.paddingBottom='56px'}
 function go(n,push){i=Math.max(0,Math.min(S.length-1,n));S.forEach((s,j)=>s.classList.toggle('on',j===i));
 document.getElementById('count').textContent=(i+1)+' / '+S.length;const a=S[i].querySelector('aside');notes.textContent=a?a.textContent.trim():'(no notes)';
-if(push!==false)history.replaceState(null,'','#'+(i+1))}
+if(push!==false)history.replaceState(null,'','#'+(i+1));if(window.notesReady)draw()}
 addEventListener('resize',fit);fit();
 go((parseInt(location.hash.slice(1))||1)-1,false);
 addEventListener('hashchange',()=>go((parseInt(location.hash.slice(1))||1)-1,false));
@@ -340,4 +363,37 @@ document.getElementById('fs').onclick=fsT;
 document.getElementById('stage').addEventListener('click',e=>{if(e.target.closest('a'))return;go(e.clientX>innerWidth/2?i+1:i-1)});
 let x0=null;addEventListener('touchstart',e=>x0=e.touches[0].clientX,{passive:true});
 addEventListener('touchend',e=>{if(x0==null)return;const dx=e.changedTouches[0].clientX-x0;if(Math.abs(dx)>40)go(dx<0?i+1:i-1);x0=null});
+
+// Notes for Claude: stored as comments (with a slide number) on review-feed post foxbuilt-deck-notes.
+const PID='foxbuilt-deck-notes',cl=document.getElementById('cl'),list=document.getElementById('list'),msg=document.getElementById('msg');
+let notesAll=[],scope='this';window.notesReady=true;
+async function api(path,body){const r=await fetch('/review-api/'+path,body?{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}:{});
+if(r.status===401)throw new Error('locked');if(!r.ok)throw new Error('error '+r.status);return r.json()}
+async function load(){try{const d=await api('feed?all=1');const p=d.posts.find(p=>p.id===PID);notesAll=p?p.react.comments:[];msg.textContent=''}
+catch(e){msg.textContent=e.message==='locked'?'Open this page from the link with your key once, then notes work here.':'Could not load notes.'}draw()}
+function draw(){document.getElementById('cbtn').innerHTML='Notes for Claude'+(notesAll.length?'<b>'+notesAll.length+'</b>':'');
+document.getElementById('t').placeholder='Note for slide '+(i+1)+': what should change?';
+const shown=scope==='this'?notesAll.filter(c=>c.slide===i+1):notesAll;list.innerHTML='';
+if(!shown.length){list.innerHTML='<p class="empty">'+(scope==='this'?'No notes on slide '+(i+1)+' yet.':'No notes yet.')+'</p>';return}
+for(const c of shown){const d=document.createElement('div');d.className='c'+(c.by==='claude'?' claude':'');
+const m=document.createElement('div');m.className='m';const who=document.createElement('span');
+who.textContent=(c.by==='claude'?'Claude':'You')+' · '+new Date(c.ts).toLocaleString([], {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});m.append(who);
+if(c.slide){const a=document.createElement('a');a.textContent='slide '+c.slide;a.onclick=()=>go(c.slide-1);m.append(a)}
+if(c.by!=='claude'){const x=document.createElement('button');x.className='x';x.textContent='delete';x.onclick=async()=>{try{const r=await api('react',{postId:PID,deleteComment:c.id});notesAll=r.react.comments;draw()}catch(e){msg.textContent='Could not delete.'}};m.append(x)}
+const t=document.createElement('div');t.textContent=c.text;t.style.whiteSpace='pre-wrap';d.append(m,t);list.append(d)}
+list.scrollTop=list.scrollHeight}
+document.getElementById('f').onsubmit=async e=>{e.preventDefault();const ta=document.getElementById('t');const text=ta.value.trim();if(!text)return;
+msg.textContent='Sending…';try{const r=await api('react',{postId:PID,comment:{text,slide:i+1}});notesAll=r.react.comments;ta.value='';msg.textContent='Sent. Claude will see it.';
+try{localStorage.removeItem('fbdraft')}catch(_){}draw()}catch(err){msg.textContent=err.message==='locked'?'Locked: open the page from your key link first.':'Could not send. Try again.'}};
+document.getElementById('t').addEventListener('input',e=>{try{localStorage.setItem('fbdraft',e.target.value)}catch(_){}});
+try{const dr=localStorage.getItem('fbdraft');if(dr)document.getElementById('t').value=dr}catch(_){}
+document.getElementById('cbtn').onclick=()=>{cl.classList.toggle('show');if(cl.classList.contains('show'))load()};
+document.getElementById('clx').onclick=()=>cl.classList.remove('show');
+document.getElementById('tThis').onclick=()=>{scope='this';document.getElementById('tThis').classList.add('on');document.getElementById('tAll').classList.remove('on');draw()};
+document.getElementById('tAll').onclick=()=>{scope='all';document.getElementById('tAll').classList.add('on');document.getElementById('tThis').classList.remove('on');draw()};
+cl.addEventListener('click',e=>e.stopPropagation());cl.addEventListener('keydown',e=>e.stopPropagation());cl.addEventListener('touchend',e=>e.stopPropagation());cl.addEventListener('touchstart',e=>e.stopPropagation());
+// A key link (#k=...) unlocks notes once: the API sets its own cookie, then the key leaves the address bar.
+(async()=>{const m=/k=([A-Za-z0-9]+)/.exec(location.hash);if(m){history.replaceState(null,'','#'+(i+1));
+try{await fetch('/review-api/auth',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({k:m[1]})})}catch(_){}}
+load()})();
 </script></body></html>
