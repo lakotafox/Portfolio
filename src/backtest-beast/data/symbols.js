@@ -1,0 +1,87 @@
+// Static source descriptions and preset symbols. Pure data plus tiny helpers, no network.
+
+/** Intervals and history limits per source (used by the UI to enable/disable choices). */
+export const SOURCES = {
+  binance: {
+    label: 'Binance (spot)',
+    intervals: ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '8h', '12h', '1d', '3d', '1w', '1M'],
+    history: 'Full history since listing, via data-api.binance.vision. Capped at 1,000,000 bars (newest kept).',
+    assetClasses: ['crypto'], example: 'BTCUSDT',
+  },
+  coinbase: {
+    label: 'Coinbase (spot)',
+    intervals: ['1m', '5m', '15m', '1h', '6h', '1d'],
+    history: 'Full history since listing, 300 candles per request. Capped at 1,000,000 bars (newest kept).',
+    assetClasses: ['crypto'], example: 'BTC-USD',
+  },
+  yahoo: {
+    label: 'Yahoo Finance',
+    intervals: ['1m', '2m', '5m', '15m', '30m', '1h', '1d', '1w', '1M'],
+    history: 'Daily and longer: full history. Intraday limits: 1m 7 days, 2m-30m 60 days, 1h 730 days.',
+    intradayLimitDays: { '1m': 7, '2m': 60, '5m': 60, '15m': 60, '30m': 60, '1h': 730 },
+    assetClasses: ['equity', 'etf', 'index', 'fx', 'future', 'crypto'], example: 'SPY',
+  },
+  csv: {
+    label: 'CSV file',
+    intervals: [], // inferred from the data
+    history: 'Any file with date/time and OHLC columns; separators , ; or tab.',
+    assetClasses: ['other'], example: 'prices.csv',
+  },
+};
+
+const y = (symbol, name) => ({ symbol, name, source: 'yahoo' });
+const b = (symbol, name) => ({ symbol, name, source: 'binance' });
+
+/** Preset symbols per asset class: { symbol, name, source }. */
+export const POPULAR = {
+  crypto: [
+    b('BTCUSDT', 'Bitcoin'), b('ETHUSDT', 'Ethereum'), b('BNBUSDT', 'BNB'), b('SOLUSDT', 'Solana'),
+    b('XRPUSDT', 'XRP'), b('ADAUSDT', 'Cardano'), b('DOGEUSDT', 'Dogecoin'), b('AVAXUSDT', 'Avalanche'),
+    b('LINKUSDT', 'Chainlink'), b('LTCUSDT', 'Litecoin'), b('DOTUSDT', 'Polkadot'), b('TRXUSDT', 'TRON'),
+  ],
+  stocks: [
+    y('SPY', 'SPDR S&P 500 ETF'), y('QQQ', 'Invesco QQQ (Nasdaq 100)'), y('IWM', 'iShares Russell 2000 ETF'),
+    y('DIA', 'SPDR Dow Jones ETF'), y('TLT', 'iShares 20+ Year Treasury ETF'), y('GLD', 'SPDR Gold Shares'),
+    y('AAPL', 'Apple'), y('MSFT', 'Microsoft'), y('NVDA', 'NVIDIA'), y('AMZN', 'Amazon'),
+    y('GOOGL', 'Alphabet'), y('META', 'Meta Platforms'), y('TSLA', 'Tesla'), y('JPM', 'JPMorgan Chase'), y('XOM', 'Exxon Mobil'),
+  ],
+  indices: [
+    y('^GSPC', 'S&P 500'), y('^IXIC', 'Nasdaq Composite'), y('^DJI', 'Dow Jones Industrial'),
+    y('^RUT', 'Russell 2000'), y('^VIX', 'CBOE Volatility Index'), y('^FTSE', 'FTSE 100'),
+  ],
+  fx: [
+    y('EURUSD=X', 'EUR/USD'), y('GBPUSD=X', 'GBP/USD'), y('USDJPY=X', 'USD/JPY'),
+    y('AUDUSD=X', 'AUD/USD'), y('USDCAD=X', 'USD/CAD'), y('USDCHF=X', 'USD/CHF'),
+  ],
+  futures: [
+    y('ES=F', 'E-mini S&P 500'), y('NQ=F', 'E-mini Nasdaq 100'), y('GC=F', 'Gold'),
+    y('CL=F', 'Crude Oil WTI'), y('ZN=F', '10-Year T-Note'), y('SI=F', 'Silver'),
+  ],
+};
+
+/** Class used for Bars.assetClass when the source did not say (symbol shape heuristics). */
+export function guessAssetClass(symbol, source) {
+  if (source === 'binance' || source === 'coinbase') return 'crypto';
+  if (/^\^/.test(symbol)) return 'index';
+  if (/=X$/.test(symbol)) return 'fx';
+  if (/=F$/.test(symbol)) return 'future';
+  if (/-(USD|USDT|EUR)$/.test(symbol)) return 'crypto';
+  return source === 'yahoo' ? 'equity' : 'other';
+}
+
+/** Case-insensitive match of the presets on symbol or name. */
+export function searchPresets(q, limit = 12) {
+  const s = String(q ?? '').trim().toLowerCase();
+  if (!s) return [];
+  const all = Object.values(POPULAR).flat();
+  const score = (p) => {
+    const sym = p.symbol.toLowerCase(), name = p.name.toLowerCase();
+    if (sym === s) return 0;
+    if (sym.startsWith(s)) return 1;
+    if (name.startsWith(s)) return 2;
+    if (sym.includes(s) || name.includes(s)) return 3;
+    return 9;
+  };
+  return all.map((p) => [score(p), p]).filter(([sc]) => sc < 9).sort((a, c) => a[0] - c[0]).slice(0, limit)
+    .map(([, p]) => ({ ...p, exchange: p.source === 'binance' ? 'Binance' : 'Yahoo', type: 'preset' }));
+}

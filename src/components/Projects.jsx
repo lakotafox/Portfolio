@@ -84,6 +84,15 @@ const projectsData = [
     featured: true
   },
   {
+    id: 'backtest-beast',
+    title: 'Backtest Beast',
+    description: 'A browser backtester for crypto, stocks, ETFs, indices, forex and futures, with full price history, preset strategies or your own code, honest costs and no look-ahead. Optimize parameters, walk forward and run Monte Carlo, all in a web worker.',
+    tag: 'Tool',
+    link: '/backtest-beast/',
+    image: '/project-images/backtest-beast.png',
+    featured: true
+  },
+  {
     id: 'wattssite',
     title: 'Watts Automotive — Dealership Site',
     description: 'A modern, premium redesign of a lifted-truck dealership landing page — cinematic hero, slick category grid, and brand-grade polish, rebuilt from a dated dealer template. Next.js + Tailwind, mobile-first.',

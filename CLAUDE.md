@@ -104,3 +104,12 @@ Grinding through the 10-course IBM AI Developer cert on Coursera. Goal is to fin
   https://portfoliocarc.netlify.app (Netlify site id 55df9804…). If the site
   "goes down", run `whois lakotafox.com` + `dig lakotafox.com` before touching code.
   Correct DNS: apex A 75.2.60.5 (Netlify LB), www CNAME portfoliocarc.netlify.app.
+
+## Backtest Beast (/backtest-beast/, added 2026-12-07)
+- React app built by Vite as a second entry (`backtest-beast/index.html` -> `src/backtest-beast/`, listed in vite.config.js rollupOptions.input).
+  Spec and binding decisions: `src/backtest-beast/CONTRACT.md`. Tests: `bun test src/backtest-beast` (241).
+- Data: crypto from data-api.binance.vision (api.binance.com is geo-blocked in the US) and Coinbase; everything else via our Yahoo proxy
+  `netlify/functions/bars.mjs` (/api/bars, /api/search in public/_redirects). Yahoo GOTCHAS: never `range=max` (silently monthly bars; use
+  period1=0), and send the plain "Mozilla/5.0" User-Agent (a full Chrome UA string gets 429).
+- Strategy code runs in a Web Worker emitted to /assets/bb-worker/ with its own CSP in public/_headers (no network, no nested workers).
+- Headless screenshots: URL hash `#tab=<tab>&autorun=1[&lookahead=1]`, page sets html[data-bb-autorun="done"] when finished.

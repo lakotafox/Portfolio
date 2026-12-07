@@ -9,6 +9,8 @@
 
 # --- function proxies ---
 /api/identify         /.netlify/functions/identify            200!
+/api/bars             /.netlify/functions/bars                200!
+/api/search           /.netlify/functions/bars                200!
 /gifsmith-api/search  /.netlify/functions/gifcities-search    200!
 
 # NOTE: no clean-URL rules for the static app folders (/gifsmith, /plant-id,

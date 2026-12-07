@@ -1,3 +1,12 @@
 # FOX TV content-hashed build chunks (see _redirects)
 /foxtv/_next/static/*
   Cache-Control: public, max-age=31536000, immutable
+
+# Backtest Beast engine worker (user strategy code runs here). A worker's CSP comes from its own script response, so
+# this policy binds only the worker, not the page: no network (fetch/XHR/WebSocket/EventSource/import from elsewhere),
+# no nested workers. 'unsafe-eval' is needed because strategies are compiled with new Function. Vite emits the worker
+# (and only the worker) under /assets/bb-worker/ (vite.config.js worker.rollupOptions).
+/assets/bb-worker/*
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'none'; worker-src 'none'; child-src 'none'; img-src 'none'; font-src 'none'; style-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'
+  X-Content-Type-Options: nosniff
+  Cache-Control: public, max-age=31536000, immutable

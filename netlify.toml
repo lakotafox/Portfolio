@@ -18,6 +18,19 @@
   status = 200
   force = true
 
+# Backtest Beast Yahoo proxy: one function, two routes (bars + search).
+[[redirects]]
+  from = "/api/bars"
+  to = "/.netlify/functions/bars"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/search"
+  to = "/.netlify/functions/bars"
+  status = 200
+  force = true
+
 # Plant Identifier app: clean URL -> its static folder (mirrors /redwoods).
 [[redirects]]
   from = "/plant-id"
