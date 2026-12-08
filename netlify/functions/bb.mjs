@@ -65,6 +65,12 @@ export function makeBBHandler({ store, env, now = () => Date.now() }) {
 
     if (route === 'announce') {
       if (req.method !== 'POST') return json(405, { error: 'POST only' });
+      if (new URL(req.url).searchParams.get('diag') === '1') {   // temporary: header NAMES and hash prefixes only
+        const h = req.headers.get('x-bb-runner-key');
+        const e = String(env.BB_RUNNER_KEY_SHA256 || '');
+        return json(200, { diag: true, headerNames: [...req.headers.keys()].sort(), keyHeaderLen: h ? h.length : 0,
+          keyHashPrefix: h ? sha256Hex(h).slice(0, 6) : null, envLen: e.length, envPrefix: e.trim().slice(0, 6) });
+      }
       const expected = env.BB_RUNNER_KEY_SHA256;
       if (!expected) return json(503, { error: 'BB_RUNNER_KEY_SHA256 is not set' });
       if (!keyMatches(req.headers.get('x-bb-runner-key'), expected)) {
