@@ -67,7 +67,15 @@ export function makeBBHandler({ store, env, now = () => Date.now() }) {
       if (req.method !== 'POST') return json(405, { error: 'POST only' });
       const expected = env.BB_RUNNER_KEY_SHA256;
       if (!expected) return json(503, { error: 'BB_RUNNER_KEY_SHA256 is not set' });
-      if (!keyMatches(req.headers.get('x-bb-runner-key'), expected)) return json(401, { error: 'bad runner key' });
+      if (!keyMatches(req.headers.get('x-bb-runner-key'), expected)) {
+        // temporary diagnostics (hash prefixes only, never the key): why does a correct key fail live?
+        if (req.headers.get('x-bb-debug') === 'hashes') {
+          const h = req.headers.get('x-bb-runner-key');
+          return json(401, { error: 'bad runner key', gotHeader: typeof h === 'string', headerLen: h ? h.length : 0,
+            headerHashPrefix: h ? sha256Hex(h).slice(0, 6) : null, expectedLen: expected.length, expectedPrefix: expected.trim().slice(0, 6) });
+        }
+        return json(401, { error: 'bad runner key' });
+      }
       let body;
       try {
         const text = await req.text();
