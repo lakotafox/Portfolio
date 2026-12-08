@@ -34,6 +34,19 @@ export const SOURCES = {
     adjustModes: ['difference', 'ratio', 'none'],
     assetClasses: ['future'], example: 'ES',
   },
+  bulk: {
+    label: 'US stocks incl. delisted (BB)', bbOnly: true,
+    intervals: ['1d'],
+    history: 'BB only. Every S&P 500 member since 1968 (dead ones too: LEH, ENE, TWTR, SIVB ...) plus all US stocks 2011-2026 incl. delisted (unadjusted), continued with Yahoo for live tickers.',
+    assetClasses: ['equity'], example: 'LEH',
+  },
+  'futures-carver': {
+    label: 'Futures 1982+ (Carver, BB)', bbOnly: true,
+    intervals: ['1d'],
+    history: 'BB only. Rob Carver\'s back-adjusted continuous futures (252 instruments, 1982 to 2024-03, close only), continued with Yahoo XX=F after that (splice gap stated).',
+    adjustModes: ['difference', 'none'],
+    assetClasses: ['future'], example: 'SP500',
+  },
   csv: {
     label: 'CSV file',
     intervals: [], // inferred from the data

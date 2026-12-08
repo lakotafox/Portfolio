@@ -2,7 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createDataService, mergeTail, parseChart, YAHOO_UA } from './data-service.js';
+import { createDataService, mergeTail, parseChart, YAHOO_UA, openBulkDir } from './data-service.js';
+import { mkdir, writeFile } from 'node:fs/promises';
 
 const DAY = 86400;
 const T0 = Date.UTC(2026, 0, 5) / 1000;
@@ -95,5 +96,24 @@ describe('data service (mock Yahoo, temp cache folder)', () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('bulk store folder', () => {
+  test('readText serves files inside the store only; the loaders get it as deps.bulk', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'bb-bulk-'));
+    try {
+      expect(await openBulkDir(join(dir, 'bulk'))).toBeNull(); // not built yet
+      await mkdir(join(dir, 'bulk', 'eq', 'k=sp_AAPL'), { recursive: true });
+      await writeFile(join(dir, 'bulk', 'manifest.json'), '{"version":1}');
+      await writeFile(join(dir, 'bulk', 'eq', 'k=sp_AAPL', 'p0.csv'), 'd,o,h,l,c,v,a\n1,1,1,1,1,1,1\n');
+      await writeFile(join(dir, 'secret.txt'), 'no');
+      const b = await openBulkDir(join(dir, 'bulk'));
+      expect(await b.readText('eq/k=sp_AAPL/p0.csv')).toMatch(/^d,o/);
+      for (const bad of ['../secret.txt', 'eq/../../secret.txt', '', 'eq//p0.csv', 'C:\\x', 'eq\\..\\x']) await expect(b.readText(bad)).rejects.toThrow(/bad bulk path/);
+      const svc = await createDataService({ cacheDir: dir, configDir: join(dir, 'config'), install: false, fetch: async () => { throw new Error('offline'); } });
+      expect(svc.bulk).toBe(true);
+      expect(typeof svc.deps().bulk.readText).toBe('function');
+    } finally { await rm(dir, { recursive: true, force: true }); }
   });
 });

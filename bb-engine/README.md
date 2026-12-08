@@ -26,6 +26,7 @@ BB opens no inbound port. The firewall is not touched.
 | `config.js` | paths and settings |
 | `set-pin.js` | `deno run --allow-read --allow-write set-pin.js 1234 [--root=DIR]` writes `config/pin.json` |
 | `install.ps1` | one-time Windows install (below) |
+| `bulk/convert.ps1`, `bulk/convert.sql` | builds the bulk store `cache\bulk` (dead US stocks, S&P 500 since 1968, Carver futures) with DuckDB: see `bulk/README.md` |
 | `smoke.js` | end-to-end check against a running server with the website's client |
 | `*.test.js` | `bun test bb-engine` (pure logic: auth limits, token expiry, splitting, cloudflared parsing, bb.mjs, codecs) |
 
@@ -35,7 +36,8 @@ The engine imports the SAME modules as the website (`src/backtest-beast/engine`,
 ## Folders on BB (`E:\backtest-beast`, `--root` elsewhere, default `.` off Windows)
 
 - `app\` the code (read-only for the service account)
-- `bin\` `deno.exe`, `cloudflared.exe`
+- `bin\` `deno.exe`, `cloudflared.exe`, `duckdb.exe` (bulk store converter only)
+- `bulk\` the raw bulk datasets (inputs of `bulk/convert.ps1`)
 - `config\` `pin.json`, `runner.key`, optional `tiingo.key` and `bb.json` (readable only by bbengine, Administrators, SYSTEM)
 - `cache\` market data, one file per `source|symbol|interval` (`cache\idb\...` for the shared loaders, `cache\yahoo\...`)
 - `logs\bb.log` server output (the boot task appends to it)
@@ -103,6 +105,9 @@ The website's loaders run in the server's main thread with two adapters and no c
   and refreshed incrementally: only the last bars are fetched, and the whole history is reloaded when the overlap shows a
   new split or dividend. Intraday bars older than Yahoo's window are kept, so BB builds up intraday history over time.
 - Tiingo: if `config\tiingo.key` exists it is passed to the loaders as `deps.tiingoKey` (and `globalThis.BB_TIINGO_KEY`).
+- Bulk store: if `cache\bulk\manifest.json` exists (built by `bulk/convert.ps1`), the folder is passed to the loaders as
+  `deps.bulk` (sources `bulk` and `futures-carver`, S&P 500 point-in-time panels, bulk tickers in search). It is opened at
+  start: restart the engine after a rebuild. `/status` reports `bulk: true|false`.
 
 ## Install on BB (once, by the lead over ssh)
 

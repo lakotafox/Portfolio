@@ -3,7 +3,7 @@
 //   deno run --unstable-worker-options --allow-net --allow-sys --allow-read --allow-write=<root> --allow-run=<cloudflared> main.js [--root=DIR] [--port=8787] [--no-tunnel]
 //
 // HTTP on 127.0.0.1 only (cloudflared is the one way in):
-//   GET  /status        { online, version, threads, poolSize, ramGB, freeRamGB, jobs, queued, cacheSize, tiingo, tunnel }
+//   GET  /status        { online, version, threads, poolSize, ramGB, freeRamGB, jobs, queued, cacheSize, tiingo, bulk, tunnel }
 //   POST /auth {pin}    { token, expires }  |  401 { error, attemptsLeft }  |  429 { error, retryAfterMs }
 //   WS   /ws?token=     section-7 protocol + portfolio, loadBars, loadPanel, searchSymbols, cancel, status
 // Wire format (src/backtest-beast/remote/bb.js): JSON text frames. Requests { id, type, token, ...payload }
@@ -62,7 +62,7 @@ export async function startServer(args = {}, { log = (m) => console.log(`[bb ${n
     const p = pool.status();
     return {
       online: true, version: VERSION, threads, poolSize, ...memory(), jobs: p.jobs, busyWorkers: p.busy, queued: p.queued,
-      cacheSize, tiingo: data.tiingo, tunnel: tunnel ? tunnel.state().url : null, at: Date.now(),
+      cacheSize, tiingo: data.tiingo, bulk: data.bulk, tunnel: tunnel ? tunnel.state().url : null, at: Date.now(),
     };
   }
 

@@ -10,6 +10,8 @@
 //   when the overlap shows a new split or dividend (Yahoo rewrites adjusted history then). Intraday history older than
 //   Yahoo's window is kept, so BB accumulates it over time. /api/search goes through netlify/functions/bars.mjs itself.
 // - Tiingo: <config>/tiingo.key, when present, is handed to the loaders as deps.tiingoKey (and globalThis.BB_TIINGO_KEY).
+// - Bulk store: <cache>/bulk (built by bulk/convert.ps1), when present, is handed to the loaders as deps.bulk
+//   (sources 'bulk' and 'futures-carver', S&P 500 point-in-time panels, bulk tickers in searchSymbols).
 
 import { join } from 'node:path';
 import { readFile, readdir, stat } from 'node:fs/promises';
@@ -93,7 +95,24 @@ export function mergeTail(cached, tail, tol = 1e-6) {
  * @param {{ cacheDir:string, configDir:string, fetch?:Function, now?:()=>number, log?:(msg:string)=>void,
  *           yahooFreshMs?:{intraday:number, daily:number}, install?:boolean }} opts
  */
-export async function createDataService({ cacheDir, configDir, fetch: baseFetch = globalThis.fetch.bind(globalThis), now = () => Date.now(), log = () => {}, yahooFreshMs = { intraday: 5 * 60e3, daily: 30 * 60e3 }, install = true } = {}) {
+/**
+ * Read-only access to the bulk store folder for the shared loaders (data/bulk-store.js). Paths come from the store's
+ * own index; anything that tries to leave the folder is refused.
+ * @returns {Promise<{dir:string, readText:(rel:string)=>Promise<string>}|null>} null when the store is not built
+ */
+export async function openBulkDir(dir) {
+  try { await stat(join(dir, 'manifest.json')); } catch { return null; }
+  return {
+    dir,
+    readText(rel) {
+      const parts = String(rel).split('/');
+      if (!rel || parts.some((p) => !p || p === '.' || p === '..' || /[\\:]/.test(p))) return Promise.reject(new Error(`bad bulk path ${rel}`));
+      return readFile(join(dir, ...parts), 'utf8');
+    },
+  };
+}
+
+export async function createDataService({ cacheDir, configDir, bulkDir = join(cacheDir, 'bulk'), fetch: baseFetch = globalThis.fetch.bind(globalThis), now = () => Date.now(), log = () => {}, yahooFreshMs = { intraday: 5 * 60e3, daily: 30 * 60e3 }, install = true } = {}) {
   const idb = createDiskIndexedDB(join(cacheDir, 'idb'));
   const yahooStore = createFileStore(join(cacheDir, 'yahoo'));
   const inflight = new Map();
@@ -188,14 +207,19 @@ export async function createDataService({ cacheDir, configDir, fetch: baseFetch 
     if (tiingoKey) globalThis.BB_TIINGO_KEY = tiingoKey;
   }
 
+  const bulk = await openBulkDir(bulkDir);
+  if (bulk) log(`bulk store: ${bulkDir}`);
+
   let dataMod = null, panelMod = null;
   const data = async () => (dataMod ||= await import('../src/backtest-beast/data/index.js'));
-  const deps = () => ({ fetch: bbFetch, ...(tiingoKey ? { tiingoKey } : {}) });
+  const deps = () => ({ fetch: bbFetch, ...(tiingoKey ? { tiingoKey } : {}), ...(bulk ? { bulk } : {}) });
 
   return {
     fetch: bbFetch,
     yahooBars,
     tiingo: !!tiingoKey,
+    bulk: !!bulk,
+    deps,
     async loadBars(q, onProgress = () => {}) {
       if (!q || typeof q !== 'object') throw new Error('loadBars needs a query');
       if (q.source === 'csv') throw new Error('CSV files are read in the browser');

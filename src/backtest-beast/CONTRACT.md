@@ -271,3 +271,21 @@ Trades record `entryOrder: 'market'|'limit'|'stop'`.
 - Install on BB (bb-engine/install.ps1, run once by the lead over ssh): Deno + cloudflared (official signed builds), a low-privilege local user
   `bbengine` that owns only E:\backtest-beast, a scheduled task at boot running the server as that user, BelowNormal priority NOT used
   (the owner wants the full machine for his jobs), firewall unchanged (no inbound rule).
+
+## 17. Bulk store on BB: dead US stocks, S&P 500 history, Carver futures (2026-12-08)
+- Free bulk datasets on BB (`E:\backtest-beast\bulk`) are converted by `bb-engine/bulk/convert.ps1` + `convert.sql` (DuckDB CLI
+  v2.0.1, SHA-256 checked) into `E:\backtest-beast\cache\bulk`: one CSV per series plus JSON indexes. Format, inputs and merge
+  rules: `bb-engine/bulk/README.md`. The data service hands it to the loaders as `deps.bulk = { readText(relPath) }`.
+- Source `bulk` (`data/bulk.js`, daily only): every S&P 500 member since 1968 incl. dead ones (S&P set: total-return adjusted),
+  every US stock 2011-2026 incl. delisted (UNADJUSTED; splits applied only where Yahoo or the S&P set confirms them), Yahoo for live
+  tickers after the bulk end (join checked, history rescaled to Yahoo). Aliases: `LEH` -> `LEHMQ-201203`, `ENE` -> `ENRNQ-200411` ...
+  Bars gain `delisted`, `lastDate`, `otcTailFrom?`, `bulk: { set, via, parts:[{from,to,what}], splitsApplied }`. `adjusted` is true
+  only when every bar is total-return adjusted; mixing is never silent (warnings name each part).
+- Source `futures-carver` (`data/futures-carver.js`, daily only): Carver's back-adjusted continuous series per instrument
+  (`adjust: 'difference'|'none'`), `rolls`, `contracts`, `contractSegments: { t, id }`, `multiplier` (Carver pointsize), spliced to
+  Yahoo `XX=F` after the Carver end with `splice: { date, carverContract, carverPrice, yahooClose, gap, gapPct, offset }`.
+  Symbols: Carver names (`SP500`, `US10`, `GOLD`) or Yahoo roots (`ES`, `ES=F`).
+- Both sources exist only on BB (`SOURCES[x].bbOnly`; the browser UI lists them only while connected). `searchSymbols` on BB includes
+  bulk tickers (dead ones flagged) and Carver instruments.
+- Point-in-time S&P 500 panels with interval 1d on BB use the bulk membership intervals and bulk prices (members are the store's own
+  tickers, e.g. `LEHMQ-201203`); `coverage.membershipSource` says so. In the browser they keep using fja05680 + Yahoo (section 15).

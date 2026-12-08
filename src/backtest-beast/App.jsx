@@ -98,12 +98,16 @@ function withFunding(bars, on) {
 const safeCurrency = (c) => (typeof c === 'string' && /^[A-Z]{3}$/.test(c) ? c : 'USD');
 const POPULAR_FLAT = Object.values(POPULAR).flat();
 
+/** Sources the browser can load by itself (the bulk-store sources exist only on BB). */
+const BROWSER_SOURCES = Object.fromEntries(Object.entries(SOURCES).filter(([, v]) => !v.bbOnly));
+
 /** Build the starting settings: defaults < last session (localStorage) < URL. */
 function initialSettings(urlSettings) {
   const stored = loadStoredSettings() || {};
   let s = { ...DEFAULT_SETTINGS, ...stored, ...urlSettings };
   if (urlSettings.symbol && !urlSettings.source) s.source = stored.source || DEFAULT_SETTINGS.source;
-  if (!SOURCES[s.source] || s.source === 'csv') s = { ...s, source: DEFAULT_SETTINGS.source, symbol: DEFAULT_SETTINGS.symbol, interval: DEFAULT_SETTINGS.interval };
+  // BB-only sources (bulk store) need a connection that does not exist yet at start-up
+  if (!SOURCES[s.source] || s.source === 'csv' || SOURCES[s.source].bbOnly) s = { ...s, source: DEFAULT_SETTINGS.source, symbol: DEFAULT_SETTINGS.symbol, interval: DEFAULT_SETTINGS.interval };
   const ivs = SOURCES[s.source].intervals || [];
   if (ivs.length && !ivs.includes(s.interval)) s.interval = ivs.includes('1d') ? '1d' : ivs[0];
   const preset = presetById(s.strategyId);
@@ -835,7 +839,7 @@ export default function App() {
           <SettingsPanel
             state={settings}
             onChange={onChange}
-            sources={SOURCES}
+            sources={bb.phase === 'connected' ? SOURCES : BROWSER_SOURCES}
             popular={POPULAR}
             presets={modePresets}
             paramSchema={preset ? undefined : compiled.params || undefined}

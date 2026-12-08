@@ -3,6 +3,7 @@
 import { loadBars } from './index.js';
 import { loadSp500, symbolsBetween, yahooTicker, guardTickerReuse, memberMask } from './sp500.js';
 import { loadTiingo } from './tiingo.js';
+import { bulkSp500 } from './bulk-store.js';
 import { sliceRange } from './util.js';
 
 const DAY = 86400000;
@@ -87,12 +88,18 @@ export async function loadPanel(universe, onProgress = () => {}, deps = {}) {
   let sp = null;
   /** @type {{label:string, source:string, symbol:string, interval:string, spans?:[number,number|null][]}[]} */
   let entries;
+  // On BB (deps.bulk) daily S&P 500 panels use the bulk store: its own membership intervals and price files, which
+  // include the dead members (LEHMQ-201203 ...), so the coverage report shows (near) nothing missing.
+  const interval0 = universe.members?.[0]?.interval ?? '1d';
+  const useBulk = pit && !!deps.bulk && interval0 === '1d';
   if (pit) {
     onProgress(0, 'S&P 500 membership');
-    sp = await (deps.loadSp500 ?? loadSp500)(deps);
+    sp = useBulk ? await bulkSp500(deps.bulk) : await (deps.loadSp500 ?? loadSp500)(deps);
     const only = universe.members?.length ? new Set(universe.members.map((m) => m.symbol)) : null;
-    const interval = universe.members?.[0]?.interval ?? '1d';
-    entries = symbolsBetween(sp, from, to).filter((s) => !only || only.has(s)).map((s) => ({ label: s, source: 'yahoo', symbol: yahooTicker(s), interval, spans: sp.spans[s] }));
+    const interval = interval0;
+    entries = symbolsBetween(sp, from, to).filter((s) => !only || only.has(s)).map((s) => (useBulk
+      ? { label: s, source: 'bulk', symbol: s, interval, spans: sp.spans[s] }
+      : { label: s, source: 'yahoo', symbol: yahooTicker(s), interval, spans: sp.spans[s] }));
     if (sp.asOf && (to ?? (deps.now ? deps.now() : Date.now())) - sp.asOf > 45 * DAY) warnings.push(`The membership list ends ${new Date(sp.asOf).toISOString().slice(0, 10)}; index changes after that date are not reflected.`);
   } else {
     entries = (universe.members ?? []).map((m) => ({ label: m.symbol, source: m.source, symbol: m.symbol, interval: m.interval }));
@@ -107,6 +114,8 @@ export async function loadPanel(universe, onProgress = () => {}, deps = {}) {
   // 2) load every member (full history: the ticker-reuse guard needs the first trade date)
   let done = 0;
   const failReasons = new Map();
+  const bulkNotes = new Map();
+  const tzCache = new Map(); // one per-day time zone offset table for all members (Intl lookups are slow)
   const loaded = await pool(entries, deps.concurrency ?? 6, async (e) => {
     const fromTiingo = async (why) => {
       if (!(pit && deps.tiingoKey)) return { reason: why };
@@ -115,8 +124,20 @@ export async function loadPanel(universe, onProgress = () => {}, deps = {}) {
     };
     /** Align a loaded series and apply the ticker-reuse guard. */
     const accept = (bars) => {
-      if (bars.warnings?.length) for (const w of bars.warnings) if (!/Yahoo serves only/.test(w)) warnings.push(`${e.label}: ${w}`);
-      const t = longBars ? normalizeTimes(bars.t, bars.tz) : bars.t;
+      if (bars.warnings?.length) {
+        for (const w of bars.warnings) {
+          if (/Yahoo serves only/.test(w)) continue;
+          // bulk members: routine notes are counted once for the panel, the rest is kept per member
+          if (e.source === 'bulk') {
+            const kind = /only a close/.test(w) ? 'close-only bars (open/high/low = close)' : /is delisted/.test(w) ? 'delisted' : /continues the series/.test(w) ? 'continued with Yahoo'
+              : /UNADJUSTED 2011-2026|Unadjusted prices|Not fully adjusted/.test(w) ? 'partly unadjusted (2011-2026 set)' : /split-like jump/.test(w) ? 'unconfirmed split-like jumps left as is'
+                : /gap\(s\) of more than 30 days/.test(w) ? 'data gaps over 30 days' : null;
+            if (kind) { bulkNotes.set(kind, (bulkNotes.get(kind) ?? 0) + 1); continue; }
+          }
+          warnings.push(`${e.label}: ${w}`);
+        }
+      }
+      const t = longBars ? normalizeTimes(bars.t, bars.tz, tzCache) : bars.t;
       const norm = dedupe(bars, t);
       const firstTime = norm.t[0];
       let spans = e.spans;
@@ -130,7 +151,8 @@ export async function loadPanel(universe, onProgress = () => {}, deps = {}) {
     };
     let res = null;
     try {
-      const bars = await load({ source: e.source, symbol: e.symbol, interval: e.interval }, undefined, deps);
+      // bulk: `to` lets the loader skip the Yahoo continuation when the panel ends before the bulk data does
+      const bars = await load({ source: e.source, symbol: e.symbol, interval: e.interval, ...(e.source === 'bulk' && to != null ? { to } : {}) }, undefined, deps);
       if (bars?.t?.length) res = accept(bars); else res = { reason: 'no bars' };
     } catch (err) { res = { reason: errText(err) }; }
     if (!res.bars && pit && deps.tiingoKey) {
@@ -203,6 +225,7 @@ export async function loadPanel(universe, onProgress = () => {}, deps = {}) {
   }
 
   // 5) warnings and coverage
+  if (bulkNotes.size) warnings.push(`Bulk store members: ${[...bulkNotes.entries()].map(([k, c]) => `${c} ${k}`).join('; ')}.`);
   for (const x of loaded) if (!x.bars) failReasons.set(x.reason, (failReasons.get(x.reason) ?? 0) + 1);
   if (missingSymbols.length) {
     const top = [...failReasons.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([r, c]) => `${c} x ${r}`).join('; ');
@@ -218,8 +241,9 @@ export async function loadPanel(universe, onProgress = () => {}, deps = {}) {
       memberDaysCovered: covered,
       asOf: sp.asOf,
       biasNote: missingSymbols.length
-        ? `${missingSymbols.length} of ${entries.length} companies that were in the S&P 500 in this window have no price history (delisted, acquired or renamed names that Yahoo no longer serves); they cover ${((1 - covered) * 100).toFixed(1)}% of member-days. Results are biased upward because failed companies are missing.`
+        ? `${missingSymbols.length} of ${entries.length} companies that were in the S&P 500 in this window have no price history (${useBulk ? 'not in the bulk store' : 'delisted, acquired or renamed names that Yahoo no longer serves'}); they cover ${((1 - covered) * 100).toFixed(1)}% of member-days. Results are biased upward because failed companies are missing.`
         : 'Every company that was in the S&P 500 in this window has prices.',
+      membershipSource: sp.source ?? null,
     };
   } else panel.coverage = null;
   onProgress(1, `Panel: ${symbols.length} symbols, ${n.toLocaleString()} bars`);
