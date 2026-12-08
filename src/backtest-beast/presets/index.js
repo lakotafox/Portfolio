@@ -2,6 +2,7 @@
 // Every preset uses only `ind.*` and `util.*`, reads bar i and earlier at bar i (no look-ahead), and is described
 // honestly: these are textbook rules, not recommendations, and none is tuned to any market.
 import { compileStrategy } from '../engine/strategy-runtime.js';
+import { PORTFOLIO_SOURCES } from './portfolio.js';
 
 const SOURCES = [
   {
@@ -157,8 +158,10 @@ export function strategy({ data, ind, params, util }) {
   },
 ];
 
+// The ten single-asset presets first, then the portfolio ones (presets/portfolio.js, `export const kind = 'portfolio'`):
+// Portfolio mode lists only the latter, single mode only the former.
 /** @type {{ id:string, name:string, description:string, code:string, params:object }[]} */
-export const PRESETS = SOURCES.map(({ id, code }) => {
+export const PRESETS = [...SOURCES, ...PORTFOLIO_SOURCES].map(({ id, code }) => {
   const c = compileStrategy(code);
   return { id, name: c.meta.name, description: c.meta.description, code, params: c.params };
 });
