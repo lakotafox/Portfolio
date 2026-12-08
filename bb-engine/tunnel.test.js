@@ -63,7 +63,8 @@ describe('startTunnel', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe('https://khabefox.com/api/bb/announce');
     expect(calls[0].headers['x-bb-runner-key']).toBe('secret-key');
-    expect(calls[0].body).toEqual({ url: 'https://seasonal-hockey-rapid-detect.trycloudflare.com', threads: 24, ramGB: 128, version: '2.0.0' });
+    // the key also rides in the body: Netlify drops the custom header before the function runs
+    expect(calls[0].body).toEqual({ url: 'https://seasonal-hockey-rapid-detect.trycloudflare.com', threads: 24, ramGB: 128, version: '2.0.0', runnerKey: 'secret-key' });
     expect(t.state().url).toBe('https://seasonal-hockey-rapid-detect.trycloudflare.com');
     // heartbeat
     await beat();

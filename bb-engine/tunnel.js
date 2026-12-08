@@ -50,7 +50,7 @@ export async function announce({ url, info, runnerKey, endpoint = ANNOUNCE_URL, 
     const res = await f(endpoint, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-bb-runner-key': runnerKey },
-      body: JSON.stringify({ url, ...info }),
+      body: JSON.stringify({ url, ...info, runnerKey }),   // in the body: Netlify drops the custom header
     });
     return { ok: res.ok, status: res.status, error: res.ok ? undefined : `HTTP ${res.status}` };
   } catch (e) {
