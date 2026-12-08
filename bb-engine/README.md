@@ -21,7 +21,11 @@ BB opens no inbound port. The firewall is not touched.
 | `split.js` | pure planning and merging for split jobs (optimize, walk-forward, Monte Carlo, portfolio sweeps) |
 | `worker-tasks.js`, `pool-worker.js` | what runs inside each worker: the website's own handler plus the chunk tasks |
 | `data-service.js`, `disk-idb.js` | the website's data loaders with a disk cache; Yahoo direct with incremental tails |
-| `codec.js` | wire format (typed arrays as `{ $f64: base64 }`, same as `src/backtest-beast/remote/bb.js`) and the cache file format |
+| `codec.js` | JSON text wire format (typed arrays as `{ $f64: base64 }`, same as `src/backtest-beast/remote/bb.js`) and the cache file format |
+| `sender.js` | replies on one session: results as binary frames (`src/backtest-beast/remote/wire.js`), size guard, a failed send becomes an error for that request |
+| `results.js` | results leave BB bounded (`src/backtest-beast/engine/result-bounds.js`), portfolio correlation computed here, cut trade lists kept for paging |
+| `panels.js` | big panels stay on BB: server-wide panel cache, panel summaries for the browser |
+| `big-result-check.js` | on BB, no server or PIN: loads the full point-in-time S&P 500 panel, runs a portfolio preset like the server and prints reply sizes |
 | `tunnel.js` | runs `cloudflared tunnel --url`, reads the trycloudflare URL, announces it, heartbeats, restarts |
 | `config.js` | paths and settings |
 | `set-pin.js` | `deno run --allow-read --allow-write set-pin.js 1234 [--root=DIR]` writes `config/pin.json` |
@@ -48,18 +52,26 @@ Optional `config\bb.json`: `{ "port": 8787, "jobWallMinutes": 30, "poolSize": nu
 ## Protocol
 
 HTTP:
-- `GET /status` -> `{ online, version, threads, poolSize, ramGB, freeRamGB, jobs, busyWorkers, queued, cacheSize, tiingo, tunnel, at }`
+- `GET /status` -> `{ online, version, threads, poolSize, ramGB, freeRamGB, jobs, busyWorkers, queued, cacheSize, tiingo, bulk, tunnel, panels, panelBytes, at }`
 - `POST /auth { pin }` -> `200 { token, expires }` | `401 { error, attemptsLeft }` | `429 { error, retryAfterMs, locked }` (+ `Retry-After`) | `400` not digits | `503` no PIN set
 - CORS and the WS `Origin` check allow khabefox.com, lakotafox.com (with www) and the Vite dev ports; add more in `bb.json`.
 
-WebSocket `/ws?token=...`, JSON text frames, the format of `src/backtest-beast/remote/bb.js`:
+WebSocket `/ws?token=...[&wire=2]`, the format of `src/backtest-beast/remote/bb.js`:
 - requests `{ id, type, token, ...payload }`: `run, optimize, walkForward, monteCarlo, lookAhead, portfolio` (payload as
-  in CONTRACT section 7; `bars: null` reuses the bars of the previous request on this connection, same for `panel`),
-  `loadBars { query }`, `loadPanel { universe }`, `searchSymbols { q }`, `status`, `cancel { id: <job id> }`
+  in CONTRACT section 7; `bars: null` reuses the bars of the previous request on this connection, same for `panel`;
+  `panelRef: { key, universe }` names a panel kept on BB), `loadBars { query }`, `loadPanel { universe, summary? }`,
+  `trades { key, offset, limit }`, `searchSymbols { q }`, `status`, `cancel { id: <job id> }`
 - replies `{ id, type: 'progress', done, total }` (data loads add `fraction, text`), `{ id, type: 'result', result }`,
-  `{ id, type: 'error', message, line?, cancelled?, timeout? }`
+  `{ id, type: 'error', message, line?, cancelled?, timeout?, sendFailed? }`
 - an invalid or expired token: `{ type: 'auth-error' }` then close code 4001. Every message is checked.
-- typed arrays travel as `{ $f64: base64 }`, `{ $u8 }`, `{ $i32 }`, `{ $f32 }`, `{ $u32 }`; NaN/Infinity outside typed arrays become `null` (plain JSON).
+- text frames: JSON, typed arrays as `{ $f64: base64 }`, `{ $u8 }`, `{ $i32 }`, `{ $f32 }`, `{ $u32 }`; NaN/Infinity
+  outside typed arrays become `null` (plain JSON). A text reply is refused above 256 MB (estimated before encoding).
+- `wire=2` (the current site): every RESULT goes as binary frames (`remote/wire.js`: `BBF1` 32-byte header + up to
+  1 MiB of a `BBM1` message = JSON header + raw 8-byte-aligned typed-array bytes); requests over 64 KiB of typed
+  arrays come the same way. Hard limit 512 MB per message. Nothing ever becomes one giant string (the 2026-12-08
+  failure: a 1,743-symbol panel as base64 JSON is ~1.4 G characters, V8 stops at ~512 M: "Invalid string length").
+- results are bounded before they leave (CONTRACT section 16): weights of the 30 most-weighted symbols + `others`,
+  the most recent 20,000 trades + `tradesTotal`, `tradeReturns`, `tradesCut.key` for `trades` pages.
 
 ## Security
 

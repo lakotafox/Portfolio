@@ -7,7 +7,7 @@
 //   wfTest    { params|null, baseParams, config }                     -> { equity, trades, metrics, withParams }
 //   bench     { config }                                              -> buy & hold { equity, metrics } over config.range
 //   mcChunk   { rets: Float64Array, runs, method, ruinDrawdown, seed, initialCapital } -> raw chunk (split.js mcChunk)
-//   pfSweep   { combos, payload: <portfolio request>, objective }      -> { rows:[{params, metrics, score}] }
+//   pfSweep   { combos, panel, payload: <portfolio request>, objective } -> { rows:[{params, metrics, score}] } (panel null = the previous one)
 //
 // Strategy code is compiled here (never in the server's main thread). Message shapes follow CONTRACT section 7:
 // progress { id, type:'progress', done, total }, result { id, type:'result', result }, error { id, type:'error', message, line? }.
@@ -28,6 +28,7 @@ const CUSTOM = new Set(['optChunk', 'wfTrain', 'wfTest', 'bench', 'mcChunk', 'pf
 export function createTaskHandler(ind) {
   const shared = createHandler(ind);
   let lastBars = null;
+  let lastPanel = null; // the shared handler keeps its own copy too; both see every message, so they agree
   let lastCompiled = null; // { code, compiled }: chunks of one job reuse the compiled strategy
 
   const compile = (code) => {
@@ -40,6 +41,7 @@ export function createTaskHandler(ind) {
   return function handle(data, post) {
     const { id, type } = data || {};
     if (data && data.bars) lastBars = data.bars;
+    if (data && data.panel) lastPanel = data.panel;
     if (!CUSTOM.has(type)) {
       // the shared handler keeps its own "previous bars"; always hand it ours so the two never disagree
       shared(data && !data.bars && lastBars ? { ...data, bars: lastBars } : data, post);
@@ -99,7 +101,7 @@ export function createTaskHandler(ind) {
           const combos = data.combos || [];
           for (let i = 0; i < combos.length; i++) {
             let out = null;
-            const req = { ...data.payload, id, type: 'portfolio', params: { ...(data.payload.params || {}), ...combos[i] }, bars: data.payload.bars || lastBars };
+            const req = { ...data.payload, id, type: 'portfolio', params: { ...(data.payload.params || {}), ...combos[i] }, bars: data.payload.bars || lastBars, panel: data.payload.panel || lastPanel };
             shared(req, (msg) => { if (msg.type === 'result' || msg.type === 'error') out = msg; });
             if (!out) throw new Error('The portfolio engine did not answer');
             if (out.type === 'error') { const e = new Error(out.message); if (out.line != null) e.line = out.line; throw e; }

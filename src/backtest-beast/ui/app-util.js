@@ -298,9 +298,11 @@ export function equityCsv(result, bars) {
   const { equity, drawdown, exposure, startIndex } = result;
   const bench = result.benchmark?.equity;
   const lines = ['time,date,close,equity,benchmark,drawdown,exposure'];
+  // a panel (portfolio) has one close per symbol, or none at all when it stays on BB: the close column is left empty
+  const close = bars.c && !Array.isArray(bars.symbols) ? bars.c : null;
   for (let i = 0; i < equity.length; i++) {
     const b = startIndex + i;
-    lines.push([bars.t[b], new Date(bars.t[b]).toISOString(), bars.c[b], equity[i], bench ? bench[i] : '', drawdown ? drawdown[i] : '', exposure ? exposure[i] : ''].join(','));
+    lines.push([bars.t[b], new Date(bars.t[b]).toISOString(), close ? close[b] : '', equity[i], bench ? bench[i] : '', drawdown ? drawdown[i] : '', exposure ? exposure[i] : ''].join(','));
   }
   return lines.join('\n');
 }

@@ -73,7 +73,7 @@ test('connect, run with progress, bars reused, status', async () => {
   });
   const client = await connectBB('1234', { ...bb, storage });
   expect(client.connected).toBe(true);
-  expect(bb.sockets[0].url).toBe('wss://abc.trycloudflare.com/ws?token=tok123');
+  expect(bb.sockets[0].url).toBe('wss://abc.trycloudflare.com/ws?token=tok123&wire=2');
   expect(JSON.parse(storage.getItem(SESSION_KEY)).token).toBe('tok123');
   const prog = [];
   const bars = { t: new Float64Array([1, 2]), c: new Float64Array([10, 11]) };

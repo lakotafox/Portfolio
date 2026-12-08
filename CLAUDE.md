@@ -120,3 +120,8 @@ Grinding through the 10-course IBM AI Developer cert on Coursera. Goal is to fin
   The site's PIN dialog connects through /api/bb/where. PIN and runner key live only on BB (E:\backtest-beast\config).
   Install gotchas: icacls /T with (OI)(CI) leaves FILES with empty ACLs (reset children instead); Register-ScheduledTask
   for another user with S4U is refused over ssh and hangs under SYSTEM, so the task uses a Windows-stored password.
+- BB wire GOTCHA (2026-12-08): never send a big value as one JSON string. V8 strings stop at ~512 M chars; the full
+  point-in-time S&P 500 panel (1,743 x 14,831 bars, ~1.04 GB of columns) is ~1.45 G chars as base64 JSON -> "send failed:
+  Invalid string length" and the UI hung at 100%. Results now go as binary frames (remote/wire.js, ?wire=2), are bounded
+  (engine/result-bounds.js), and big universes stay on BB (loadPanel { summary: true } + panelRef). In bb.log a job with
+  no "started" line is a loadBars/loadPanel, not a compute job. `bb-engine/big-result-check.js` measures reply sizes on BB.

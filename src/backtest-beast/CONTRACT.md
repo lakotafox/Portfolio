@@ -210,6 +210,8 @@ his PC "BB" (Ryzen 9 3900X 24 threads, 128 GB, 9 TB free on E:). Without the PIN
   is closed at its last real close times (1 + config.delistReturn, default 0) with a warning. Result = section 3 Result fields plus
   `weights` (sampled for charts), `contrib:[{symbol, pnl, pnlPct, trades, avgWeight}]`, `turnover`, `grossExposure`, `netExposure` per bar,
   `benchmark` = equal-weight buy & hold of the alive members, rebalanced monthly (or one chosen symbol via config.benchmarkSymbol).
+  Results that come from BB are bounded (section 16): weights hold the 30 most-weighted symbols plus `others`, trades the most
+  recent 20,000 plus `tradesTotal` / `tradeReturns` / `tradesCut`, and `correlation` is precomputed.
 - Pairs helpers: `ind.ols(x, y, n) -> { beta, alpha, resid }` (rolling OLS of y on x), `ind.spread(x, y, beta)`; util `rank(values[], i)`,
   `topK(scores[], k, i)` (indexes of the k best at bar i, NaN ignored).
 - Presets (portfolio): momentum rotation (top-K by 12-1 month return, monthly), dual momentum (SPY / VEU / BIL style), inverse-volatility
@@ -253,7 +255,32 @@ Trades record `entryOrder: 'market'|'limit'|'stop'`.
   cache size); `POST /auth {pin}` -> `{ token, expires }`; `WS /ws?token=` carries the section-7 protocol (`run, optimize, walkForward, monteCarlo,
   lookAhead`, plus `portfolio`, `loadBars`, `loadPanel`, `searchSymbols`, `cancel`) with progress streaming. Bars/panels are loaded ON BB (no CORS,
   all sources incl. Yahoo direct with UA "Mozilla/5.0", Binance vision zips, Deribit, Tiingo if a key file exists) and cached on disk
-  (E:\backtest-beast\cache, one file per source|symbol|interval, incremental tail updates). Results stream back as JSON; big arrays as base64 Float64.
+  (E:\backtest-beast\cache, one file per source|symbol|interval, incremental tail updates). Results stream back as JSON; big arrays as base64 Float64
+  (wire 1), or as binary frames (wire 2, below).
+- Wire 2 (2026-12-08; the browser opens `WS /ws?token=..&wire=2`): every RESULT is sent as binary WebSocket frames
+  (`src/backtest-beast/remote/wire.js`, shared by bb.js and the server): a message = 'BBM1' + JSON header (typed arrays
+  replaced by `{ $ta, off, len }`, an array referenced twice stored once, non-finite numbers as `{ $num }`) + raw
+  8-byte-aligned typed-array bytes, cut into frames of at most 1 MiB ('BBF1' 32-byte header: seq, index, count, total,
+  frameBytes, request id). bb.js reassembles them into one buffer and unpacks typed arrays as views. Requests with more than
+  64 KiB of typed arrays go the same way. Hard guard 512 MB per message; JSON text replies (progress, errors, wire 1) are
+  refused above 256 MB. Any failure to encode or send a reply becomes `{ id, type:'error', message, sendFailed:true }` for
+  that request (bb-engine/sender.js), and a reply bb.js cannot read fails its request: a job never waits forever.
+  (Root cause of 2026-12-08: the full point-in-time S&P 500 panel, 1,743 symbols x 14,831 bars, ~1.1 GB of columns, was
+  sent as one base64 JSON string of ~1.4 G characters; V8 strings stop at ~512 M: "send failed: Invalid string length".)
+- Bounded results (`engine/result-bounds.js`, applied by bb-engine/results.js to run / portfolio / optimize.oos /
+  walkForward results): per-bar series once each; `weights` = the ~500 sampled closes with at most 30 series (largest mean
+  |weight|, panel order, `symbolIndex`) + `others` (per-sample sum of the rest) + `othersCount`, `totalSymbols`; `contrib`
+  one row per symbol; `trades` = the most recent 20,000 with `tradesTotal`, `tradeReturns` (every trade's return on equity,
+  Monte Carlo uses it) and `tradesCut: { total, sent, from, key }`; `trades { key, offset, limit }` pages the full list
+  (kept for the last 4 results of the connection). Portfolio results carry `correlation: { labels, values }` for the 30
+  most-weighted symbols, computed on BB. Results under the limits are unchanged.
+- Big panels stay on BB: while connected, a universe that is point-in-time or has more than 60 members (`panelStaysOnBB`,
+  ui/portfolio-util.js) is loaded with `loadPanel { universe, summary: true }`. BB keeps the panel (server-wide cache of
+  the last 2, 6 h) and answers a summary (bb-engine/panels.js): `{ remote: { key, bytes }, symbols, t, meta, warnings,
+  coverage, align, interval, counts: { t, alive, members|null, priced } }` (counts at <= 500 sampled dates). Compute
+  requests then carry `panelRef: { key, universe }` instead of `panel`; BB reloads the panel from `universe` if it was
+  evicted or BB restarted. Each pool worker receives a given panel once (pool.js `sentPanel`). Universes of 60 members or
+  fewer load the full panel into the browser as before.
 - Compute: a pool of Deno Workers (threads - 2) created with `deno: { permissions: 'none' }` (no file, net, env, run access) runs strategy code;
   optimize / walk-forward / Monte Carlo / portfolio sweeps are split across the pool. Per-job wall limit (default 30 min, configurable), cancellable.
 - Auth: PIN stored as PBKDF2-SHA256 (200k iterations, random salt) in E:\backtest-beast\config\pin.json; constant-time compare.
@@ -266,7 +293,8 @@ Trades record `entryOrder: 'market'|'limit'|'stop'`.
   `{ url, threads, ramGB, version, at }` in Netlify Blobs store `bb-engine`, strong consistency), `GET /api/bb/where` -> that record + `online`
   (announced or heartbeat within 3 min). BB heartbeats every 60 s.
 - Website transport (src/backtest-beast/remote/): `connectBB(pin)` -> fetch /api/bb/where, POST <url>/auth, open WS; `bbClient` exposes the same
-  promise API as engine/client.js (`runInWorker(type, payload, onProgress)`, `cancel`) plus `loadBars`, `loadPanel`, `searchSymbols`, `status()`.
+  promise API as engine/client.js (`runInWorker(type, payload, onProgress)`, `cancel`) plus `loadBars`, `loadPanel(universe, onProgress, { summary })`,
+  `trades(key, offset, limit)`, `searchSymbols`, `status()`.
   The app switches every call to bbClient while connected (token in sessionStorage). TopBar shows a BB chip: online/offline, threads, RAM, jobs.
 - Install on BB (bb-engine/install.ps1, run once by the lead over ssh): Deno + cloudflared (official signed builds), a low-privilege local user
   `bbengine` that owns only E:\backtest-beast, a scheduled task at boot running the server as that user, BelowNormal priority NOT used

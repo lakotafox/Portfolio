@@ -44,6 +44,7 @@ export function createPool({ size = defaultPoolSize(), createWorker = denoWorker
     slot.worker = w;
     slot.port = ch.port1;
     slot.sentBars = null;
+    slot.sentPanel = null;
     w.onmessage = null; // untrusted: strategy code could write there
     slot.port.onmessage = (ev) => onReply(slot, ev.data);
     w.onerror = (ev) => {
@@ -94,10 +95,16 @@ export function createPool({ size = defaultPoolSize(), createWorker = denoWorker
       let bars = task.payload.bars;
       if (bars && bars === slot.sentBars) bars = null; // the worker still holds them
       else if (bars) slot.sentBars = bars;
+      // same for a panel: a 1,700-symbol point-in-time panel is ~1 GB, cloned once per worker, not once per job
+      let panel = task.payload.panel;
+      if (panel && panel === slot.sentPanel) panel = null;
+      else if (panel) slot.sentPanel = panel;
+      const msg = { ...task.payload, id: task.id, type: task.type, bars };
+      if ('panel' in task.payload) msg.panel = panel;
       try {
-        slot.port.postMessage({ ...task.payload, id: task.id, type: task.type, bars });
+        slot.port.postMessage(msg);
       } catch (e) {
-        slot.busy = null; task.running = null; slot.sentBars = null;
+        slot.busy = null; task.running = null; slot.sentBars = null; slot.sentPanel = null;
         task.reject(e);
       }
     }
@@ -269,11 +276,15 @@ async function runWalkForward(payload, options, onProgress, run, workers) {
 async function runMonteCarlo(payload, options, onProgress, run, workers) {
   const result = options.result || payload.result;
   if (!result) return run('monteCarlo', payload, onProgress);
-  // only trades and config are read: never ship the equity arrays to the workers
-  const slim = { trades: (result.trades || []).map((x) => ({ pnl: x.pnl, equityAtEntry: x.equityAtEntry, pnlPct: x.pnlPct })), config: { initialCapital: result.config?.initialCapital } };
+  // only trades and config are read: never ship the equity arrays to the workers. A bounded result (cut trade list,
+  // engine/result-bounds.js) carries every trade's return as tradeReturns instead.
+  const given = result.tradeReturns && result.tradeReturns.length ? Float64Array.from(result.tradeReturns) : null;
+  const slim = given
+    ? { trades: [], tradeReturns: given, config: { initialCapital: result.config?.initialCapital } }
+    : { trades: (result.trades || []).map((x) => ({ pnl: x.pnl, equityAtEntry: x.equityAtEntry, pnlPct: x.pnlPct })), config: { initialCapital: result.config?.initialCapital } };
   const plan = planMonteCarlo(options, workers);
   if (plan.single) return run('monteCarlo', { ...payload, bars: undefined, options: { ...options, result: slim } }, onProgress);
-  const rets = Float64Array.from(slim.trades.map(tradeReturn));
+  const rets = given || Float64Array.from(slim.trades.map(tradeReturn));
   if (!rets.length) throw new Error('Monte Carlo needs at least one trade');
   const initialCapital = options.initialCapital ?? result.config?.initialCapital ?? 10000;
   const total = plan.chunks.reduce((a, c) => a + c.runs, 0);
@@ -291,8 +302,9 @@ async function runPortfolioSweep(payload, options, onProgress, run, workers) {
   const plan = planPortfolioSweep(grid, workers, options);
   const prog = aggregate(plan.combos.length, onProgress);
   const inner = { ...payload, options: rest };
+  // the panel rides at the top level so each worker receives it once (pump() skips a panel the worker already holds)
   const parts = await Promise.all(plan.chunks.map(([a, b], k) => run('pfSweep', {
-    bars: payload.bars, payload: { ...inner, bars: undefined }, combos: plan.combos.slice(a, b), objective: options.objective || 'sharpe',
+    bars: payload.bars, panel: payload.panel, payload: { ...inner, bars: undefined, panel: undefined }, combos: plan.combos.slice(a, b), objective: options.objective || 'sharpe',
   }, prog(k)).then((r) => r.rows)));
   return mergePortfolioSweep(parts, { minTrades: options.minTrades || 0 });
 }

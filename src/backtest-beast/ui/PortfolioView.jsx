@@ -39,7 +39,9 @@ export default function PortfolioView({ res, panel, currency = 'USD', logScale, 
 
   const weights = useMemo(() => {
     const w = normalizeWeights(res.weights, symbols, times, t, res.startIndex);
-    return w ? { times: w.times, series: groupSeries(res.weights?.symbols || symbols, w.series) } : null;
+    // BB sends the most-weighted symbols plus `others` (the rest, summed per sample), section 16
+    const extra = res.weights?.others ? { values: res.weights.others, count: res.weights.othersCount ?? 0 } : null;
+    return w ? { times: w.times, series: groupSeries(res.weights?.symbols || symbols, w.series, undefined, extra) } : null;
   }, [res, symbols, times, t]);
 
   const gross = seriesStats(res.grossExposure), net = seriesStats(res.netExposure);
@@ -52,6 +54,7 @@ export default function PortfolioView({ res, panel, currency = 'USD', logScale, 
   const maxAbsPnl = useMemo(() => contribRows.reduce((m, r) => Math.max(m, Math.abs(r.pnl || 0)), 0) || 1, [contribRows]);
 
   const corr = useMemo(() => {
+    if (res.correlation?.labels) return res.correlation; // computed on BB (the browser may hold only a panel summary)
     if (!panel?.c?.length) return null;
     const pick = correlationPick(panel.symbols, res.contrib, CORR_CAP);
     return correlationMatrix(panel, { i0: res.startIndex, i1: res.endIndex, pick });
@@ -106,7 +109,7 @@ export default function PortfolioView({ res, panel, currency = 'USD', logScale, 
             { label: 'Avg gross', value: gross ? pct(gross.avg, 0) : '—', sub: gross ? `max ${pct(gross.max, 0)}` : '' },
             { label: 'Avg net', value: net ? pct(net.avg, 0) : '—', sub: net ? `now ${pct(net.last, 0)}` : '', tone: net && net.avg < 0 ? 'down' : null },
             { label: 'Turnover', value: Number.isFinite(turnover) ? `${num(turnover, 1)}x` : '—', sub: 'per year' },
-            { label: 'Trades', value: num(res.trades?.length ?? res.metrics?.trades, 0), sub: `${num(symbols.length, 0)} symbols` },
+            { label: 'Trades', value: num(res.tradesTotal ?? res.trades?.length ?? res.metrics?.trades, 0), sub: `${num(symbols.length, 0)} symbols` },
           ]}
         />
         {weights ? (
@@ -122,7 +125,7 @@ export default function PortfolioView({ res, panel, currency = 'USD', logScale, 
         </Panel>
         <Panel
           title="Correlation"
-          sub={corr ? `daily returns over the range${panel.symbols.length > CORR_CAP ? ` · the ${CORR_CAP} most-weighted of ${num(panel.symbols.length, 0)}` : ''}` : ''}
+          sub={corr ? `daily returns over the range${symbols.length > CORR_CAP ? ` · the ${CORR_CAP} most-weighted of ${num(symbols.length, 0)}` : ''}` : ''}
           bodyClassName="p-2"
         >
           {corr && corr.labels.length > 1 ? (

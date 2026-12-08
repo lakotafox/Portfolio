@@ -38,7 +38,8 @@ export function tradeReturn(t) {
 }
 
 /**
- * @param {{trades:{pnl?:number, equityAtEntry?:number, pnlPct:number}[], config?:{initialCapital?:number}}} result  a backtest Result (only trades and config are read)
+ * @param {{trades:{pnl?:number, equityAtEntry?:number, pnlPct:number}[], tradeReturns?:ArrayLike<number>, config?:{initialCapital?:number}}} result  a backtest Result
+ *   (only trades, tradeReturns and config are read; tradeReturns, when present, replaces the trades)
  * @param {{runs?:number, method?:'bootstrap'|'shuffle', ruinDrawdown?:number, seed?:number, initialCapital?:number}} [options]
  * @param {(done:number,total:number)=>void} [onProgress]
  * @returns {{finalEquity:{p5:number,p25:number,p50:number,p75:number,p95:number}, maxDD:{p5:number,p25:number,p50:number,p75:number,p95:number},
@@ -51,7 +52,8 @@ export function monteCarlo(result, options = {}, onProgress) {
   const { runs = 1000, method = 'bootstrap', ruinDrawdown = 0.5, seed = 12345 } = options;
   if (method !== 'bootstrap' && method !== 'shuffle') throw new Error(`Unknown Monte Carlo method "${method}"`);
   const E0 = options.initialCapital ?? result.config?.initialCapital ?? 10000;
-  const rets = Float64Array.from((result.trades || []).map(tradeReturn));
+  // a bounded BB result (engine/result-bounds.js) carries every trade's return as tradeReturns
+  const rets = result.tradeReturns && result.tradeReturns.length ? Float64Array.from(result.tradeReturns) : Float64Array.from((result.trades || []).map(tradeReturn));
   const n = rets.length;
   if (!n) throw new Error('Monte Carlo needs at least one trade');
   const R = Math.max(1, Math.floor(runs));

@@ -5,12 +5,15 @@
 // HTTP on 127.0.0.1 only (cloudflared is the one way in):
 //   GET  /status        { online, version, threads, poolSize, ramGB, freeRamGB, jobs, queued, cacheSize, tiingo, bulk, tunnel }
 //   POST /auth {pin}    { token, expires }  |  401 { error, attemptsLeft }  |  429 { error, retryAfterMs }
-//   WS   /ws?token=     section-7 protocol + portfolio, loadBars, loadPanel, searchSymbols, cancel, status
-// Wire format (src/backtest-beast/remote/bb.js): JSON text frames. Requests { id, type, token, ...payload }
-// (loadBars { query }, loadPanel { universe }, searchSymbols { q }, cancel { id: <job id> }). Replies
+//   WS   /ws?token=[&wire=2]  section-7 protocol + portfolio, loadBars, loadPanel, searchSymbols, trades, cancel, status
+// Wire format (src/backtest-beast/remote/bb.js): requests { id, type, token, ...payload } (loadBars { query },
+// loadPanel { universe, summary? }, searchSymbols { q }, trades { key, offset, limit }, cancel { id: <job id> }; compute
+// requests may name a panel kept here with panelRef { key, universe } instead of carrying it). Replies
 // { id, type:'progress', done, total, text? } | { id, type:'result', result } | { id, type:'error', message, line?, cancelled? }.
-// Typed arrays travel as { $f64: base64 } etc. (codec.js). An invalid or expired token gets { type:'auth-error' } and
-// close code 4001.
+// Text frames are JSON with typed arrays as { $f64: base64 } etc. (codec.js). With ?wire=2 every RESULT goes as binary
+// frames (src/backtest-beast/remote/wire.js: raw typed-array bytes, 1 MiB frames, hard size guard) and requests may come
+// as binary frames too. Results are bounded first (results.js). Any failure to send a reply becomes an error reply for
+// that request id (sender.js). An invalid or expired token gets { type:'auth-error' } and close code 4001.
 
 import { join } from 'node:path';
 import { mkdir, readFile, stat } from 'node:fs/promises';
@@ -20,6 +23,10 @@ import { createDataService } from './data-service.js';
 import { startTunnel } from './tunnel.js';
 import { encodeWire, decodeWire } from './codec.js';
 import { loadSettings, parseArgs, VERSION } from './config.js';
+import { createSender } from './sender.js';
+import { createPanelStore, panelKey, panelSummary } from './panels.js';
+import { shapeResult, createTradeStore } from './results.js';
+import { createReassembler, unpackMessage, MAX_MESSAGE_BYTES } from '../src/backtest-beast/remote/wire.js';
 
 export const COMPUTE_TYPES = new Set(['run', 'optimize', 'walkForward', 'monteCarlo', 'lookAhead', 'portfolio']);
 const PROGRESS_MS = 100;
@@ -51,6 +58,8 @@ export async function startServer(args = {}, { log = (m) => console.log(`[bb ${n
   });
   const pool = createPool({ size: poolSize, createWorker: denoWorkerFactory(), wallMs: s.wallMs });
   const data = await createDataService({ cacheDir: s.cacheDir, configDir: s.configDir, log });
+  // big panels (point-in-time S&P 500: ~1 GB) stay here; the browser gets a summary and names them by key
+  const panels = createPanelStore({ max: 2 });
 
   let cacheSize = 0;
   const refreshCache = async () => { try { cacheSize = await data.cacheBytes(); } catch { /* keep the old value */ } };
@@ -63,6 +72,7 @@ export async function startServer(args = {}, { log = (m) => console.log(`[bb ${n
     return {
       online: true, version: VERSION, threads, poolSize, ...memory(), jobs: p.jobs, busyWorkers: p.busy, queued: p.queued,
       cacheSize, tiingo: data.tiingo, bulk: data.bulk, tunnel: tunnel ? tunnel.state().url : null, at: Date.now(),
+      panels: panels.size, panelBytes: panels.bytes(),
     };
   }
 
@@ -105,13 +115,15 @@ export async function startServer(args = {}, { log = (m) => console.log(`[bb ${n
       if (origin && !allowed.has(origin)) return new Response('origin not allowed', { status: 403 });
       if ((req.headers.get('upgrade') || '').toLowerCase() !== 'websocket') return new Response('expected a WebSocket', { status: 426 });
       const token = url.searchParams.get('token') || '';
+      const wire = Math.min(2, Math.max(1, Math.floor(Number(url.searchParams.get('wire')) || 1))); // 2 = binary results
       const ip = clientIp(req, remote); // read headers now: the request is closed after the upgrade
       // An unknown token still upgrades, then closes with 4001 so the browser can tell "log in again" from "offline".
       const { socket, response } = Deno.upgradeWebSocket(req, { idleTimeout: 120 });
+      socket.binaryType = 'arraybuffer';
       const ok = !!auth.check(token);
       socket.onopen = () => {
         if (!ok) { sendRaw(socket, { type: 'auth-error', message: 'Not signed in (or the session expired)' }); socket.close(4001, 'auth'); return; }
-        try { attachSession(socket, token, ip); } catch (e) { log(`session setup failed: ${e.message}`); try { socket.close(1011, 'error'); } catch { /* closed */ } }
+        try { attachSession(socket, token, ip, wire); } catch (e) { log(`session setup failed: ${e.message}`); try { socket.close(1011, 'error'); } catch { /* closed */ } }
       };
       return response;
     }
@@ -124,11 +136,13 @@ export async function startServer(args = {}, { log = (m) => console.log(`[bb ${n
     try { socket.send(encodeWire(obj)); return true; } catch (e) { log(`send failed: ${e.message}`); return false; }
   }
 
-  function attachSession(socket, token, ip) {
+  function attachSession(socket, token, ip, wire = 1) {
     const jobs = new Map();
     let lastBars = null, lastPanel = null;
-    log(`ws open from ${ip}`);
-    const send = (obj) => sendRaw(socket, obj);
+    const trades = createTradeStore();
+    const asm = createReassembler({ maxBytes: MAX_MESSAGE_BYTES, maxMessages: 4 });
+    log(`ws open from ${ip}${wire >= 2 ? ' (binary)' : ''}`);
+    const send = createSender(socket, { wire, log });
     const failAuth = () => { send({ type: 'auth-error', message: 'The session expired; enter the PIN again' }); try { socket.close(4001, 'auth'); } catch { /* closed */ } };
 
     const progressSender = (id, kind) => {
@@ -144,13 +158,39 @@ export async function startServer(args = {}, { log = (m) => console.log(`[bb ${n
       };
     };
 
-    function track(id, promise, cancel) {
+    /** Bounded result (+ correlation for portfolios); a cut trade list is kept for the paged 'trades' request. */
+    function finishCompute(type, res, panel) {
+      const { result, trades: full } = shapeResult(type, res, { panel });
+      if (full && result.tradesCut) result.tradesCut.key = trades.put(full);
+      return result;
+    }
+
+    /** Panel named by a compute request: kept here, or loaded again from its universe (after a restart). */
+    function resolvePanel(ref, onFraction) {
+      if (!ref || typeof ref !== 'object') return Promise.reject(new Error('panelRef must be { key, universe }'));
+      const key = typeof ref.key === 'string' && ref.key ? ref.key : ref.universe ? panelKey(ref.universe) : null;
+      if (!key) return Promise.reject(new Error('panelRef needs a key or a universe'));
+      const hit = panels.get(key);
+      if (hit) return Promise.resolve(hit);
+      if (!ref.universe) return Promise.reject(new Error('That universe is no longer loaded on BB; run it again to reload it.'));
+      return panels.load(key, () => data.loadPanel(ref.universe, (f) => onFraction(Number.isFinite(f) ? f : 0)));
+    }
+
+    function track(id, promise, cancel, finish) {
       if (jobs.has(id)) { send({ id, type: 'error', message: `Request id ${id} is already running` }); return; }
       const entry = { cancel };
       jobs.set(id, entry);
       const t0 = Date.now();
       promise.then(
-        (result) => { if (jobs.get(id) === entry) { jobs.delete(id); send({ id, type: 'result', result }); } },
+        (result) => {
+          if (jobs.get(id) !== entry) return;
+          jobs.delete(id);
+          let out = result;
+          if (finish) {
+            try { out = finish(result); } catch (e) { log(`job ${id} result shaping failed: ${e.stack || e.message}`); send({ id, type: 'error', message: `Could not prepare the result: ${e.message}` }); return; }
+          }
+          send({ id, type: 'result', result: out });
+        },
         (err) => {
           if (jobs.get(id) !== entry) return;
           jobs.delete(id);
@@ -166,11 +206,29 @@ export async function startServer(args = {}, { log = (m) => console.log(`[bb ${n
     socket.onmessage = (ev) => {
       try { onMessage(ev); } catch (e) { log(`message failed: ${e.stack || e.message}`); send({ type: 'error', message: `Server error: ${e.message}` }); }
     };
-    const onMessage = (ev) => {
-      if (typeof ev.data !== 'string') { send({ type: 'error', message: 'text frames only' }); return; }
-      if (ev.data.length > MAX_FRAME) { send({ type: 'error', message: 'message too large' }); return; }
+    const onBinary = (u8) => {
+      let r;
+      try { r = asm.push(u8); } catch (e) { send({ ...(e.id != null ? { id: e.id } : {}), type: 'error', message: `Bad request frame: ${e.message}` }); return; }
+      if (!r || !r.done) return;
       let msg;
-      try { msg = decodeWire(ev.data); } catch { send({ type: 'error', message: 'bad JSON' }); return; }
+      try { msg = unpackMessage(r.bytes); } catch (e) { send({ ...(r.id != null ? { id: r.id } : {}), type: 'error', message: `Bad request: ${e.message}` }); return; }
+      try { handle(msg); } catch (e) { log(`message failed: ${e.stack || e.message}`); send({ ...(msg && msg.id != null ? { id: msg.id } : {}), type: 'error', message: `Server error: ${e.message}` }); }
+    };
+    const onMessage = (ev) => {
+      const d = ev.data;
+      if (typeof d !== 'string') {
+        if (d instanceof ArrayBuffer) onBinary(new Uint8Array(d));
+        else if (ArrayBuffer.isView(d)) onBinary(new Uint8Array(d.buffer, d.byteOffset, d.byteLength));
+        else if (typeof Blob !== 'undefined' && d instanceof Blob) d.arrayBuffer().then((b) => onBinary(new Uint8Array(b)), () => {});
+        else send({ type: 'error', message: 'unsupported frame' });
+        return;
+      }
+      if (d.length > MAX_FRAME) { send({ type: 'error', message: 'message too large' }); return; }
+      let msg;
+      try { msg = decodeWire(d); } catch { send({ type: 'error', message: 'bad JSON' }); return; }
+      handle(msg);
+    };
+    const handle = (msg) => {
       if (!msg || typeof msg !== 'object') return;
       // every message needs a valid token: the connection's, still alive, and the same one if the message carries one
       if (!auth.check(token) || (msg.token != null && msg.token !== token)) { failAuth(); return; }
@@ -194,10 +252,22 @@ export async function startServer(args = {}, { log = (m) => console.log(`[bb ${n
       }
       if (type === 'loadPanel') {
         const u = msg.universe ?? msg.options?.universe;
+        // summary: the panel stays here (server-wide cache) and the browser gets what its screens need (panels.js)
+        const summary = !!(msg.summary ?? msg.options?.summary);
+        const key = summary ? panelKey(u) : null;
+        const prog = progressSender(id, 'data');
         let stop = null;
-        const p = new Promise((resolve, reject) => { stop = reject; data.loadPanel(u, progressSender(id, 'data')).then(resolve, reject); });
+        const p = new Promise((resolve, reject) => {
+          stop = reject;
+          (summary ? panels.load(key, () => data.loadPanel(u, prog)) : data.loadPanel(u, prog)).then(resolve, reject);
+        });
         p.then(refreshCache, () => {});
-        track(id, p, (r) => stop(Object.assign(new Error(r), { cancelled: true })));
+        track(id, p, (r) => stop(Object.assign(new Error(r), { cancelled: true })),
+          summary ? (panel) => { lastPanel = panel; return panelSummary(panel, key); } : undefined);
+        return;
+      }
+      if (type === 'trades') {
+        try { send({ id, type: 'result', result: trades.page(msg.key, msg.offset, msg.limit) }); } catch (e) { send({ id, type: 'error', message: e.message }); }
         return;
       }
       if (type === 'searchSymbols') {
@@ -205,21 +275,38 @@ export async function startServer(args = {}, { log = (m) => console.log(`[bb ${n
         return;
       }
       if (COMPUTE_TYPES.has(type)) {
-        const { id: _i, type: _t, token: _k, ...payload } = msg;
+        const { id: _i, type: _t, token: _k, panelRef, ...payload } = msg;
         // bars: null means "the bars of my previous request" (section 10); same for a portfolio's panel
         if (payload.bars) lastBars = payload.bars;
         else if ('bars' in payload && type !== 'monteCarlo') payload.bars = lastBars;
         if (payload.panel) lastPanel = payload.panel;
         else if ('panel' in payload) payload.panel = lastPanel;
-        const job = pool.runJob(type, payload, progressSender(id, 'compute'));
-        log(`job ${id} ${type} started (pool ${poolSize})`);
-        track(id, job, (r) => job.cancel(r));
+        const progress = progressSender(id, 'compute');
+        let job = null, stop = null, stopped = false;
+        const p = new Promise((resolve, reject) => {
+          stop = reject;
+          const start = () => {
+            if (stopped) return;
+            job = pool.runJob(type, payload, progress);
+            log(`job ${id} ${type} started (pool ${poolSize})`);
+            job.then(resolve, reject);
+          };
+          if (!panelRef) { start(); return; }
+          // a panel kept on BB (panels.js): never shipped by the browser
+          resolvePanel(panelRef, (f) => progress(f, 1)).then((panel) => { payload.panel = panel; lastPanel = panel; start(); }, reject);
+        });
+        track(id, p, (r) => {
+          stopped = true;
+          if (job) job.cancel(r);
+          stop(Object.assign(new Error(r), { cancelled: true }));
+        }, (res) => finishCompute(type, res, payload.panel || null));
         return;
       }
       send({ id, type: 'error', message: `Unknown request type "${type}"` });
     };
     socket.onclose = () => {
       log(`ws closed from ${ip}`);
+      asm.clear();
       for (const j of jobs.values()) { try { j.cancel('Disconnected'); } catch { /* done */ } }
       jobs.clear();
     };

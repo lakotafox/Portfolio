@@ -16,6 +16,8 @@
 //
 // Engine routing (section 16): while the Backtest Beast engine on BB is connected (remote/bb.js), EVERY data load
 // (except reading a local CSV file) and every engine call goes to BB; otherwise the in-browser worker and loaders run.
+// Big universes (point-in-time, or more than REMOTE_PANEL_MIN symbols) stay on BB: the browser holds a panel summary
+// and portfolio jobs name the panel (panelRef). Results from BB are bounded: a cut trade list pages in on demand.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart3, Code2, Dice5, FileDown, FileUp, ListOrdered, SlidersHorizontal, Waypoints, ShieldCheck, ShieldAlert, Loader2, LineChart, PieChart } from 'lucide-react';
 import Shell from './ui/Shell.jsx';
@@ -40,8 +42,9 @@ import UniversePicker from './ui/UniversePicker.jsx';
 import PortfolioView, { CoverageBanner } from './ui/PortfolioView.jsx';
 import { optionalModule } from './ui/optional.js';
 import {
-  BUILTIN_UNIVERSES, FALLBACK_PORTFOLIO_CODE, isPortfolioCode, presetKind, toUniverse, universeKey, universePresets,
+  BUILTIN_UNIVERSES, FALLBACK_PORTFOLIO_CODE, averageCount, isPortfolioCode, panelPayload, panelStaysOnBB, presetKind, toUniverse, universeKey, universePresets,
 } from './ui/portfolio-util.js';
+import { monteCarloSource } from './engine/result-bounds.js';
 import { BBError, connectBB, reconnectBB, savedSession, whereBB } from './remote/bb.js';
 import { date, num } from './ui/format.js';
 import { tradesToCsv } from './ui/trades-logic.js';
@@ -259,17 +262,25 @@ export default function App() {
   const ensurePanel = useCallback(async (s) => {
     const u = toUniverse(s.universe);
     if (!u || (!u.members.length && !u.pointInTime)) throw new Error('The universe is empty: add symbols or pick a preset in the Universe section.');
-    const key = universeKey(u);
+    const r = remote();
+    // a big universe stays on BB (only its summary comes here); the cache tells the two kinds apart
+    const onBB = !!r && panelStaysOnBB(u) && !(DEV && url.mock === 'portfolio');
+    const key = `${universeKey(u)}${onBB ? '|bb' : ''}`;
     if (panelCache.current.key === key && panelCache.current.panel) return panelCache.current.panel;
     setJob('load');
     setProgress(null);
-    const r = remote();
     setStatus(`Loading ${u.pointInTime ? 'point-in-time S&P 500 members' : `${u.members.length} symbols`}${r ? ' on BB' : ''}…`);
     const onP = (f, text) => { setProgress(Number.isFinite(f) ? f : null); if (text) setStatus(text); };
     let panel;
     if (DEV && url.mock === 'portfolio') {
       const { mockPanel } = await import('./ui/mock-panel.js');
       panel = mockPanel(u);
+    } else if (onBB) {
+      panel = await r.loadPanel(u, onP, { summary: true });
+      if (!panel?.remote?.key) throw new Error('Backtest Beast did not keep the panel (update BB).');
+      panel.remote = { ...panel.remote, universe: u };
+      const avg = averageCount(panel.counts?.members || panel.counts?.alive);
+      setStatus(`Panel on BB: ${num(panel.symbols.length, 0)} symbols · ${num(panel.t.length, 0)} bars${avg != null ? ` · about ${num(avg, 0)} ${panel.counts?.members ? 'members' : 'priced'} per date` : ''}`);
     } else if (r) {
       panel = await r.loadPanel(u, onP);
     } else {
@@ -285,7 +296,7 @@ export default function App() {
 
   /** Bars or Panel for the current mode, and the request field that carries it. */
   const ensureData = useCallback(async (s) => {
-    if (s.mode === 'portfolio') { const panel = await ensurePanel(s); return { data: panel, payload: { panel } }; }
+    if (s.mode === 'portfolio') { const panel = await ensurePanel(s); return { data: panel, payload: panelPayload(panel) }; }
     const bars = await ensureBars(s);
     return { data: bars, payload: { bars: withFunding(bars, s.config?.funding !== false) } };
   }, [ensureBars, ensurePanel]);
@@ -321,7 +332,7 @@ export default function App() {
       const p = presetById(s.strategyId);
       setRun({ res, bars, settings: s, name: p ? p.name : res.meta?.name || 'Custom strategy', id, kind: portfolio ? 'portfolio' : 'single' });
       setFocus(null);
-      setStatus(`${portfolio ? `${num(bars.symbols.length, 0)} symbols · ` : ''}${num(res.endIndex - res.startIndex + 1, 0)} bars · ${num(res.trades.length, 0)} trades · ${ms} ms${where}`);
+      setStatus(`${portfolio ? `${num(bars.symbols.length, 0)} symbols · ` : ''}${num(res.endIndex - res.startIndex + 1, 0)} bars · ${num(res.tradesTotal ?? res.trades.length, 0)} trades · ${ms} ms${where}`);
       return res;
     } catch (e) {
       fail(e, 'Backtest');
@@ -382,7 +393,8 @@ export default function App() {
     setProgress(0);
     setStatus(`Monte Carlo${remote() ? ' on BB' : ''}…`);
     try {
-      const res = await call('monteCarlo', { options: { result: { trades: r.res.trades, config: r.res.config }, runs: f.runs, method: f.method, ruinDrawdown: f.ruinDrawdown } }, onProg);
+      // a cut trade list (BB, section 16) carries every trade's return as tradeReturns
+      const res = await call('monteCarlo', { options: { result: monteCarloSource(r.res), runs: f.runs, method: f.method, ruinDrawdown: f.ruinDrawdown } }, onProg);
       setMc({ res, form: f, source, runId: r.id });
       setStatus(`Monte Carlo: ${num(res.runs, 0)} runs of ${num(res.trades, 0)} trades`);
     } catch (e) {
@@ -398,6 +410,37 @@ export default function App() {
   }), [research]);
 
   const stop = useCallback(() => { cancelWorker('Stopped'); bbRef.current?.cancel('Stopped'); }, []);
+
+  /** Page in the rest of a cut trade list from BB (result.tradesCut, section 16). */
+  const loadAllTrades = useCallback(async () => {
+    const r0 = runRef.current;
+    const cut = r0?.res?.tradesCut;
+    const c = remote();
+    if (!cut?.key) return;
+    if (!c) { setError('Connect to Backtest Beast to load the rest of the trades.'); return; }
+    setError(null);
+    setJob('trades');
+    setProgress(0);
+    try {
+      const all = [];
+      let offset = 0;
+      for (;;) {
+        const page = await c.trades(cut.key, offset);
+        all.push(...page.trades);
+        offset = page.offset + page.trades.length;
+        setProgress(page.total ? offset / page.total : 1);
+        setStatus(`Trades from BB: ${num(offset, 0)} of ${num(page.total, 0)}`);
+        if (!page.trades.length || offset >= page.total) break;
+      }
+      setRun((cur) => (cur && cur.id === r0.id ? { ...cur, res: { ...cur.res, trades: all, tradesCut: null } } : cur));
+      setStatus(`${num(all.length, 0)} trades loaded from BB`);
+    } catch (e) {
+      fail(e, 'Loading trades');
+    } finally {
+      setJob(null);
+      setProgress(null);
+    }
+  }, [remote, fail]);
 
   // refs so the callbacks above read the latest forms without re-creating
   const optFormRef = useRef(optForm); optFormRef.current = optForm;
@@ -677,6 +720,13 @@ export default function App() {
     </span>
   );
 
+  const tradesCutNotice = res?.tradesCut ? (
+    <Notice kind="info">
+      {`Showing the most recent ${num(res.trades.length, 0)} of ${num(res.tradesCut.total, 0)} trades; the full list stays on BB. Metrics and Monte Carlo use every trade. `}
+      <button type="button" className={buttonClass} onClick={loadAllTrades} disabled={busy || bb.phase !== 'connected'}>Load all trades</button>
+    </Notice>
+  ) : null;
+
   let content;
   if (tab === 'overview') {
     content = !run ? (
@@ -714,12 +764,14 @@ export default function App() {
       busy ? loadingBlock : <div className="p-3"><NeedsRun action={<button type="button" className={primaryButtonClass} onClick={() => runBacktest()}>Run backtest</button>}>No trades yet. Run a backtest to list them here.</NeedsRun></div>
     ) : isPf ? (
       <div className="flex h-full min-h-[640px] flex-col gap-3 p-3">
+        {tradesCutNotice}
         <div className="min-h-[600px] flex-1">
           <TradesTable trades={res.trades} currency={currency} />
         </div>
       </div>
     ) : (
       <div className="flex h-full min-h-[720px] flex-col gap-3 p-3">
+        {tradesCutNotice}
         <Panel title="Price" sub={focus ? 'click a trade to jump to it · double-click the chart to reset' : `${bars.symbol} · click a trade to jump to it`} actions={legend} flush bodyClassName="p-1" className="shrink-0">
           <PriceChart bars={bars} startIndex={res.startIndex} endIndex={res.endIndex} trades={res.trades} overlays={overlays} height={330} focus={focus} logScale={priceLog} unadjustedBefore={unadjusted?.before ?? null} />
         </Panel>
@@ -946,7 +998,7 @@ function ReportTab({ run, settings }) {
   };
   return (
     <div className="flex flex-col gap-3 p-3">
-      <Panel title="Export" sub={`${name} · ${bars.symbol} ${bars.interval || ''} · ${num(res.trades.length, 0)} trades`}>
+      <Panel title="Export" sub={`${name} · ${bars.symbol || (bars.symbols ? `${num(bars.symbols.length, 0)} symbols` : '')} ${bars.interval || ''} · ${res.tradesCut ? `latest ${num(res.trades.length, 0)} of ${num(res.tradesCut.total, 0)}` : num(res.trades.length, 0)} trades${res.tradesCut ? ' (load all in the Trades tab)' : ''}`}>
         <div className="flex flex-wrap gap-2">
           <button type="button" className={buttonClass} onClick={() => download(`${base}-trades.csv`, tradesToCsv(res.trades), 'text/csv')}><FileDown aria-hidden="true" className="h-3.5 w-3.5" />Trades CSV</button>
           <button type="button" className={buttonClass} onClick={() => download(`${base}-equity.csv`, equityCsv(res, bars), 'text/csv')}><FileDown aria-hidden="true" className="h-3.5 w-3.5" />Equity CSV</button>

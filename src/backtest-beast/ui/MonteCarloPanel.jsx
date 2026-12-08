@@ -37,7 +37,7 @@ export default function MonteCarloPanel({ form, setForm, mc, stale, run, currenc
   }, [samples, useLog, currency]);
 
   if (!run) return <div className="p-3"><NeedsRun /></div>;
-  const nTrades = run.res.trades.length;
+  const nTrades = run.res.tradesTotal ?? run.res.trades.length; // a cut list (BB) still runs on every trade (tradeReturns)
 
   return (
     <div className="flex flex-col gap-3 p-3">

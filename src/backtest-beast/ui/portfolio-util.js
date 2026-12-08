@@ -205,9 +205,10 @@ export function normalizeWeights(weights, symbols, rangeTimes, allTimes, startIn
 
 /**
  * Group series for the stacked chart: the `max` largest by mean |w| keep a colour (fixed order by that size), the rest
- * are summed into "Other". Returns [{ name, color, values }].
+ * are summed into "Other". `extra` = weights BB already folded ({ values, count }: result.weights.others /
+ * othersCount, section 16) joins "Other". Returns [{ name, color, values }].
  */
-export function groupSeries(symbols, series, max = SERIES_COLORS.length) {
+export function groupSeries(symbols, series, max = SERIES_COLORS.length, extra = null) {
   const score = series.map((a, s) => {
     let sum = 0, k = 0;
     for (let i = 0; i < a.length; i++) if (a[i] === a[i]) { sum += Math.abs(a[i]); k++; }
@@ -216,13 +217,37 @@ export function groupSeries(symbols, series, max = SERIES_COLORS.length) {
   const keep = score.slice(0, score.length > max ? max - 1 : max);
   const rest = score.slice(keep.length);
   const out = keep.map((x, j) => ({ name: symbols[x.s] ?? `#${x.s}`, color: SERIES_COLORS[j], values: series[x.s] }));
-  if (rest.length) {
+  const ex = extra && isArr(extra.values) && extra.values.length === (series[0]?.length ?? -1) && (extra.count ?? 1) > 0 ? extra : null;
+  if (rest.length || ex) {
     const len = series[0].length;
     const o = new Float64Array(len);
     for (const x of rest) { const a = series[x.s]; for (let i = 0; i < len; i++) if (a[i] === a[i]) o[i] += a[i]; }
-    out.push({ name: `Other (${rest.length})`, color: OTHER_COLOR, values: o });
+    if (ex) for (let i = 0; i < len; i++) { const v = ex.values[i]; if (v === v && v != null) o[i] += v; }
+    out.push({ name: `Other (${rest.length + (ex ? ex.count ?? 0 : 0)})`, color: OTHER_COLOR, values: o });
   }
   return out;
+}
+
+// ---- panels that stay on BB (section 16) ----------------------------------------------------------------------------
+/** Universes bigger than this (or point-in-time ones) are loaded and kept on BB; the browser gets a summary. */
+export const REMOTE_PANEL_MIN = 60;
+
+/** True when a universe's panel should stay on BB (while connected): point-in-time, or more than REMOTE_PANEL_MIN members. */
+export function panelStaysOnBB(u) {
+  return !!u && (!!u.pointInTime || (u.members || []).length > REMOTE_PANEL_MIN);
+}
+
+/** Request fields that carry a panel: the panel itself, or a reference to the one BB keeps. */
+export function panelPayload(panel) {
+  return panel && panel.remote && panel.remote.key ? { panelRef: { key: panel.remote.key, universe: panel.remote.universe } } : { panel };
+}
+
+/** Average of a sampled count series (e.g. summary.counts.members), or null. */
+export function averageCount(a) {
+  if (!isArr(a) || !a.length) return null;
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i];
+  return s / a.length;
 }
 
 /** { avg, max, last } of a per-bar series (finite values only). */
