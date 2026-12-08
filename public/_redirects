@@ -12,6 +12,8 @@
 /api/bars             /.netlify/functions/bars                200!
 /api/search           /.netlify/functions/bars                200!
 /gifsmith-api/search  /.netlify/functions/gifcities-search    200!
+/api/bb/announce      /.netlify/functions/bb/announce         200!
+/api/bb/where         /.netlify/functions/bb/where            200!
 
 # NOTE: no clean-URL rules for the static app folders (/gifsmith, /plant-id,
 # …) — in _redirects a rule for "/x" ALSO matches "/x/", so a forced

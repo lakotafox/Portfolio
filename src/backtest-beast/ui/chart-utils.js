@@ -76,6 +76,23 @@ export function logTicks(min, max, count = 5) {
   return out;
 }
 
+/**
+ * Price-axis ticks and their formatter. Linear: nice ticks inside [min, max], dropping 0 and negatives when the
+ * prices are all positive. Log: 1-2-5 per decade (logTicks), labelled with just enough decimals per value.
+ * @returns {{ ticks:number[], format:(v:number)=>string }}
+ */
+export function priceTicks(min, max, count = 5, { log = false, positive = false } = {}) {
+  if (log && min > 0) {
+    let ticks = logTicks(min, max, count);
+    // a narrow log window can come back with too few ticks: fall back to nice linear ones (all > 0 here)
+    if (ticks.length < 2) ticks = innerTicks(min, max, count).ticks.filter((v) => v > 0);
+    const format = (v) => num(v, v >= 100 ? 0 : clamp(Math.ceil(-Math.log10(v) + 1e-9) + 1, 0, 8));
+    return { ticks, format };
+  }
+  const { step, ticks } = innerTicks(min, max, count);
+  return { ticks: positive ? ticks.filter((v) => v > 0) : ticks, format: tickFormat(step) };
+}
+
 /** First index with arr[i] >= x (arr ascending, typed or plain). */
 export function lowerBound(arr, x, lo = 0, hi = arr.length) {
   while (lo < hi) { const m = (lo + hi) >>> 1; if (arr[m] < x) lo = m + 1; else hi = m; }

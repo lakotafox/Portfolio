@@ -5,7 +5,7 @@
 import { useEffect, useId, useMemo, useState } from 'react';
 import { compact, date, dateTime, pct, price } from './format.js';
 import {
-  aggregate, axisText, barSpacing, bucketSize, clamp, DAY, gridLine, innerTicks, linear, thinTicks, tickFormat, timeTicks, useMeasure, useZoomPan,
+  aggregate, axisText, barSpacing, bucketSize, clamp, DAY, gridLine, linear, logScale as logS, priceTicks, thinTicks, timeTicks, useMeasure, useZoomPan,
 } from './chart-utils.js';
 
 const AXIS_W = 64;      // right price axis
@@ -17,10 +17,12 @@ const FALLBACK = ['#3987e5', '#d95926', '#9085e9', '#d55181', '#c98500', '#199e7
  * @param {{ bars: import('../CONTRACT').Bars, startIndex?: number, endIndex?: number,
  *   trades?: { id:number, side:1|-1, entryIndex:number, exitIndex:number, entryPrice:number, exitPrice:number, pnl:number, pnlPct:number, exitReason?:string }[],
  *   overlays?: { name:string, values:ArrayLike<number>, color?:string }[], height?: number,
- *   focus?: { from:number, to:number, key?:any } | null }} props
+ *   focus?: { from:number, to:number, key?:any } | null, logScale?: boolean, unadjustedBefore?: number|null }} props
  *   focus: bar index window to scroll/zoom to (e.g. a trade picked in the trades table); a new object re-applies it.
+ *   logScale: log price axis (falls back to linear when a visible price is <= 0, e.g. difference-adjusted futures).
+ *   unadjustedBefore: bar index where roll-adjusted history starts; bars before it are labelled UNADJUSTED.
  */
-export default function PriceChart({ bars, startIndex, endIndex, trades = [], overlays = [], height = 440, focus = null }) {
+export default function PriceChart({ bars, startIndex, endIndex, trades = [], overlays = [], height = 440, focus = null, logScale = false, unadjustedBefore = null }) {
   const n = bars?.c?.length ?? 0;
   const [boxRef, size] = useMeasure();
   const clipId = `bb-pc-${useId().replace(/:/g, '')}`;
@@ -69,10 +71,16 @@ export default function PriceChart({ bars, startIndex, endIndex, trades = [], ov
         if (x != null && Number.isFinite(x)) { if (x < lo) lo = x; if (x > hi) hi = x; }
       }
     }
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return { lo: 0, hi: 1, rawLo: 0, log: false };
+    if (logScale && lo > 0) {
+      const f = Math.pow(hi / lo, 0.06) || 1.01;
+      return { lo: lo / f, hi: hi * f, rawLo: lo, log: true };
+    }
     const padY = (hi - lo) * 0.06 || Math.abs(hi) * 0.01 || 1;
-    return { lo: lo - padY, hi: hi + padY };
-  }, [agg, overlays]);
-  const yP = linear(yDom.lo, yDom.hi, priceBottom, TOP);
+    // never pad an all-positive series below zero (that put a stray "0" tick at the bottom)
+    return { lo: lo > 0 ? Math.max(lo - padY, lo * 0.02) : lo - padY, hi: hi + padY, rawLo: lo, log: false };
+  }, [agg, overlays, logScale]);
+  const yP = yDom.log ? logS(yDom.lo, yDom.hi, priceBottom, TOP) : linear(yDom.lo, yDom.hi, priceBottom, TOP);
   const vMax = useMemo(() => {
     if (!agg) return 1;
     let m = 0;
@@ -169,9 +177,9 @@ export default function PriceChart({ bars, startIndex, endIndex, trades = [], ov
     return { winE, lossE, winX, lossX, winL, lossL, count: inView.length };
   }, [agg, trades, W, innerW, span, k, i0, i1, view.from, yDom, priceBottom]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const yAxis = useMemo(() => innerTicks(yDom.lo, yDom.hi, Math.max(2, Math.floor((priceBottom - TOP) / 48))), [yDom, priceBottom]);
+  const yAxis = useMemo(() => priceTicks(yDom.lo, yDom.hi, Math.max(2, Math.floor((priceBottom - TOP) / 48)), { log: yDom.log, positive: yDom.rawLo > 0 }), [yDom, priceBottom]);
   const yTicks = yAxis.ticks;
-  const fmtTick = tickFormat(yAxis.step);
+  const fmtTick = yAxis.format;
   const xTicks = useMemo(() => {
     if (!n || !W) return [];
     return thinTicks(timeTicks(bars.t, Math.max(view.from, 0), Math.min(view.to, n - 1), Math.max(2, Math.floor(innerW / 90))), (i) => slotX(i + 0.5), 70);
@@ -199,6 +207,7 @@ export default function PriceChart({ bars, startIndex, endIndex, trades = [], ov
   const hoverPrice = hovering && hover.py >= TOP && hover.py <= priceBottom ? yP.invert(hover.py) : null;
 
   const shadeL = s0 > view.from ? clamp(slotX(s0), 0, innerW) : 0;
+  const unadjX = Number.isFinite(unadjustedBefore) && unadjustedBefore > 0 && unadjustedBefore > view.from ? clamp(slotX(unadjustedBefore), 0, innerW) : null;
   const shadeR = s1 + 1 < view.to ? clamp(slotX(s1 + 1), 0, innerW) : innerW;
 
   const onMove = (e) => {
@@ -238,6 +247,13 @@ export default function PriceChart({ bars, startIndex, endIndex, trades = [], ov
               {shadeR < innerW && <rect x={shadeR} y={0} width={innerW - shadeR} height={volBottom} style={{ fill: 'var(--bb-bg)', opacity: 0.55 }} />}
               {shadeL > 0 && <line x1={shadeL} x2={shadeL} y1={0} y2={volBottom} style={{ stroke: 'var(--bb-muted)', strokeDasharray: '3 3', opacity: 0.6 }} />}
               {shadeR < innerW && <line x1={shadeR} x2={shadeR} y1={0} y2={volBottom} style={{ stroke: 'var(--bb-muted)', strokeDasharray: '3 3', opacity: 0.6 }} />}
+              {unadjX != null && unadjX > 0 && (
+                <g>
+                  <rect x={0} y={TOP - 8} width={unadjX} height={priceBottom - TOP + 8} style={{ fill: 'var(--bb-warn)', opacity: 0.05 }} />
+                  <line x1={unadjX} x2={unadjX} y1={TOP - 8} y2={volBottom} style={{ stroke: 'var(--bb-warn)', strokeDasharray: '4 3', opacity: 0.8 }} />
+                  {unadjX > 90 && <text x={unadjX - 6} y={priceBottom - 6} textAnchor="end" style={{ ...axisText, fill: 'var(--bb-warn)', fontWeight: 600, letterSpacing: '0.06em' }}>UNADJUSTED</text>}
+                </g>
+              )}
               {paths && (
                 <>
                   <path d={paths.upV} style={{ fill: 'var(--bb-up)', opacity: 0.32 }} />

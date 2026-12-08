@@ -8,6 +8,7 @@ export const STORAGE_KEY = 'bb:settings:v1';
 export const DEFAULT_SETTINGS = Object.freeze({
   source: 'binance', symbol: 'BTCUSDT', interval: '1d', from: null, to: null, adjusted: true,
   strategyId: 'sma-cross', params: {}, code: '', config: {},
+  mode: 'single', universe: null, adjust: null,
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -50,9 +51,23 @@ export function readUrlState(loc = typeof location !== 'undefined' ? location : 
   if (get('adj') != null) s.adjusted = get('adj') !== '0';
   if (get('cfg')) { try { s.config = JSON.parse(get('cfg')); } catch { /* ignore a broken cfg */ } }
   if (get('code')) { try { s.code = b64d(get('code')); s.strategyId = 'custom'; } catch { /* ignore */ } }
+  if (get('mode') === 'portfolio' || get('mode') === 'single') s.mode = get('mode');
+  if (get('adj2')) s.adjust = ['none', 'difference', 'ratio'].includes(get('adj2')) ? get('adj2') : 'none';
+  if (get('uni') || get('u') != null) {
+    // uni=<preset id> (resolved by App), u=SPY,TLT,binance:BTCUSDT (members), al=i (intersection), uint=1w
+    const iv = get('uint') || '1d';
+    const members = (get('u') || '').split(',').filter(Boolean).map((x) => {
+      const [a, b] = x.includes(':') ? x.split(':') : ['yahoo', x];
+      return { source: a, symbol: b.toUpperCase(), interval: iv };
+    });
+    s.universe = { id: get('uni') || 'custom', name: get('uni') ? '' : 'Custom', members, align: get('al') === 'i' ? 'intersection' : 'union', ...(get('pit') ? { pointInTime: get('pit') } : {}) };
+  }
   const flag = (k) => ['1', 'true', 'yes'].includes(String(get(k) || '').toLowerCase());
   const trade = get('trade') != null && Number.isFinite(Number(get('trade'))) ? Number(get('trade')) : null;
-  return { settings: s, tab: get('tab'), autorun: flag('autorun'), lookahead: flag('lookahead'), trade };
+  return {
+    settings: s, tab: get('tab'), autorun: flag('autorun'), lookahead: flag('lookahead'), trade,
+    connect: flag('connect'), logPrice: flag('log'), mock: get('mock') || null, mockbb: get('mockbb') || null,
+  };
 }
 
 /** Hash string for the shareable part of the state (market, strategy, params, config, tab). */
@@ -69,6 +84,18 @@ export function toHash(s, tab) {
   if (s.source === 'yahoo' && s.adjusted === false) h.set('adj', '0');
   if (s.config && Object.keys(s.config).length) h.set('cfg', JSON.stringify(s.config));
   if (s.strategyId === 'custom' && s.code) h.set('code', b64e(s.code));
+  if (s.mode === 'portfolio') {
+    h.set('mode', 'portfolio');
+    const u = s.universe;
+    if (u) {
+      if (u.id && !String(u.id).endsWith('*') && u.id !== 'custom') h.set('uni', u.id);
+      else h.set('u', (u.members || []).map((m) => (m.source === 'yahoo' ? m.symbol : `${m.source}:${m.symbol}`)).join(','));
+      if (u.align === 'intersection') h.set('al', 'i');
+      const iv = u.members?.[0]?.interval;
+      if (iv && iv !== '1d') h.set('uint', iv);
+      if (u.pointInTime) h.set('pit', u.pointInTime);
+    }
+  } else if (s.source === 'futures' && s.adjust) h.set('adj2', s.adjust);
   if (tab && tab !== 'overview') h.set('tab', tab);
   return h.toString().replace(/%3A/g, ':').replace(/%2C/g, ',');
 }
@@ -101,7 +128,7 @@ export function toConfig(s) {
 /** Cache key for loaded bars. */
 export function barsKey(s) {
   if (s.source === 'csv') return `csv|${s.file ? `${s.file.name}|${s.file.size}|${s.file.lastModified}` : 'none'}`;
-  return `${s.source}|${s.symbol}|${s.interval}|${s.source === 'yahoo' ? s.adjusted !== false : ''}`;
+  return `${s.source}|${s.symbol}|${s.interval}|${s.source === 'yahoo' ? s.adjusted !== false : ''}|${s.source === 'futures' ? s.adjust || 'difference' : ''}`;
 }
 
 /** Numeric params of a schema: [{ key, label, def, min, max, step }]. */

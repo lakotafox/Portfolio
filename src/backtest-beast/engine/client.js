@@ -13,7 +13,9 @@
 // - silence: a request is stopped when its port stays silent for 10 s. Progress (from the private port only)
 //   re-arms this timer, so an optimizer that keeps finishing combinations may run longer, but a single strategy
 //   evaluation (one grid combination, one walk-forward window, one look-ahead cut) that hangs for 10 s is stopped.
-// - hard: 'run' and 'lookAhead' also have a total limit that progress never resets (run: 10 s, lookAhead: 60 s).
+// - hard: 'run', 'portfolio' and 'lookAhead' also have a total limit that progress never resets (run / portfolio: 10 s,
+//   lookAhead: 60 s).
+// Bars and Panels already sent to the current worker are not cloned again (bars: null / panel: null = reuse).
 // Stopping = terminate the worker (the only way to interrupt a busy loop) and spawn a fresh one; every request in
 // flight on that worker is rejected.
 
@@ -22,7 +24,7 @@ const INIT_TYPE = 'bb-init'; // same string in worker.js
 
 /** Total time limits (ms) per request type, derived from the silence limit; progress cannot extend these. */
 export function hardLimits(timeoutMs) {
-  return { run: timeoutMs, lookAhead: timeoutMs * 6 };
+  return { run: timeoutMs, portfolio: timeoutMs, lookAhead: timeoutMs * 6 };
 }
 
 const defaultFactory = () => new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
@@ -37,11 +39,13 @@ export function createClient({ createWorker = defaultFactory, timeoutMs = DEFAUL
   let port = null;     // our end of the private channel to the current worker
   let nextId = 1;
   let sentBars = null; // the Bars object the current worker already holds
+  let sentPanel = null; // the Panel object the current worker already holds
   const pending = new Map();
 
   function spawn() {
     worker = createWorker();
     sentBars = null;
+    sentPanel = null;
     const channel = new MessageChannel();
     port = channel.port1;
     worker.onmessage = null; // the worker's global channel is untrusted: strategy code may write to it
@@ -119,7 +123,10 @@ export function createClient({ createWorker = defaultFactory, timeoutMs = DEFAUL
     let bars = payload.bars;
     if (bars && bars === sentBars) bars = null;        // the worker still has it
     else if (bars) sentBars = bars;
-    port.postMessage({ ...payload, id, type, bars });
+    let panel = payload.panel;
+    if (panel && panel === sentPanel) panel = null;   // same for a portfolio Panel
+    else if (panel) sentPanel = panel;
+    port.postMessage({ ...payload, id, type, bars, panel });
     promise.cancel = () => { if (pending.has(id)) cancel(); };
     return promise;
   }

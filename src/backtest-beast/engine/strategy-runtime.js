@@ -109,7 +109,42 @@ export function not(a) {
   return out;
 }
 
-export const util = Object.freeze({ gt, lt, crossOver, crossUnder, where, hold, shift, fill, and, or, not });
+/**
+ * Ranks of every symbol at bar i (section 12): values = one series per symbol; returns a Float64Array (one per
+ * symbol) with 1 = the HIGHEST value, ties sharing their average rank, NaN for a NaN / missing value.
+ * @param {ArrayLike<number>[]} values
+ * @param {number} i
+ */
+export function rank(values, i) {
+  const S = values.length, out = new Float64Array(S).fill(NaN);
+  const idx = [];
+  for (let k = 0; k < S; k++) { const x = values[k] ? values[k][i] : NaN; if (typeof x === 'number' && x === x) idx.push(k); }
+  idx.sort((a, b) => values[b][i] - values[a][i] || a - b);
+  for (let p = 0; p < idx.length;) {
+    let q = p;
+    while (q + 1 < idx.length && values[idx[q + 1]][i] === values[idx[p]][i]) q++;
+    const r = (p + q) / 2 + 1;
+    for (let m = p; m <= q; m++) out[idx[m]] = r;
+    p = q + 1;
+  }
+  return out;
+}
+
+/**
+ * Indexes of the k symbols with the highest score at bar i, best first (NaN ignored, ties to the lower index).
+ * @param {ArrayLike<number>[]} scores
+ * @param {number} k
+ * @param {number} i
+ * @returns {number[]}
+ */
+export function topK(scores, k, i) {
+  const idx = [];
+  for (let m = 0; m < scores.length; m++) { const x = scores[m] ? scores[m][i] : NaN; if (typeof x === 'number' && x === x) idx.push(m); }
+  idx.sort((a, b) => scores[b][i] - scores[a][i] || a - b);
+  return idx.slice(0, Math.max(0, Math.floor(k)));
+}
+
+export const util = Object.freeze({ gt, lt, crossOver, crossUnder, where, hold, shift, fill, and, or, not, rank, topK });
 
 // ---------------------------------------------------------------------------------------------------------------
 // Sandbox
@@ -214,8 +249,30 @@ export function copyBars(bars) {
     if (a && typeof a.slice === 'function') out[f] = a.slice();
   }
   if (Array.isArray(bars.warnings)) out.warnings = bars.warnings.slice();
+  if (bars.funding && typeof bars.funding === 'object') {
+    out.funding = { ...bars.funding };
+    for (const f of ['t', 'rate']) if (bars.funding[f] && typeof bars.funding[f].slice === 'function') out.funding[f] = bars.funding[f].slice();
+  }
+  if (bars.contract && typeof bars.contract === 'object') out.contract = { ...bars.contract };
+  if (Array.isArray(bars.rolls)) out.rolls = bars.rolls.map((r) => ({ ...r }));
   return out;
 }
+
+/** Copy of a Panel for user code: every per-symbol array, the timeline, masks and meta are fresh copies. */
+export function copyPanel(panel) {
+  const out = { ...panel };
+  if (panel.t && typeof panel.t.slice === 'function') out.t = panel.t.slice();
+  for (const f of [...FIELDS.slice(1), 'alive', 'member']) {
+    const a = panel[f];
+    if (Array.isArray(a)) out[f] = a.map((x) => (x && typeof x.slice === 'function' ? x.slice() : x));
+  }
+  if (Array.isArray(panel.symbols)) out.symbols = panel.symbols.slice();
+  if (Array.isArray(panel.meta)) out.meta = panel.meta.map((m) => (m && typeof m === 'object' ? { ...m } : m));
+  if (Array.isArray(panel.warnings)) out.warnings = panel.warnings.slice();
+  return out;
+}
+
+const REBALANCE = ['bar', 'weekly', 'monthly'];
 
 // Strategy code is compiled with a `//# sourceURL=` directive so that stack frames of user code are named
 // "bb-strategy.js:LINE:COL" in V8, JavaScriptCore and SpiderMonkey alike. LINE counts from the start of the
@@ -290,13 +347,18 @@ export function resolveParams(schema = {}, values = {}) {
  * which keeps the look-ahead check, the optimizer and walk-forward honest.
  * @param {string} code
  * @param {{ind?:object}} [options]  ind = indicator library passed to every run unless run() is given its own
- * @returns {{ meta:{name:string, description:string}, params:object,
- *             run:(args:{data:object, params?:object, ind?:object}) => Float64Array }}
+ * A portfolio strategy (`export const kind = 'portfolio'`, section 12) is run with a Panel (`run({ panel })`, or the
+ * panel passed as `data`) and returns its weights: one Float64Array per symbol (NaN = keep). A single-asset strategy
+ * returns a Float64Array of targets, or `{ target, limit, stop, tif }` (section 13) with Float64Array target / limit /
+ * stop (NaN = market) and tif a number or a Float64Array.
+ * @returns {{ meta:{name:string, description:string}, params:object, kind:'single'|'portfolio',
+ *             rebalance:'bar'|'weekly'|'monthly'|number, band:number,
+ *             run:(args:{data?:object, panel?:object, params?:object, ind?:object}) => Float64Array|Float64Array[]|object }}
  */
 export function compileStrategy(code, options = {}) {
   if (typeof code !== 'string' || !code.trim()) throw new Error('Strategy code is empty');
   const meta = readMeta(code);
-  const body = `"use strict";\n${blockImports(stripExports(code))}\n;return { strategy: typeof strategy === 'function' ? strategy : undefined, params: typeof params === 'undefined' ? undefined : params };${SOURCE_TAG}`;
+  const body = `"use strict";\n${blockImports(stripExports(code))}\n;return { strategy: typeof strategy === 'function' ? strategy : undefined, params: typeof params === 'undefined' ? undefined : params, kind: typeof kind === 'undefined' ? undefined : kind, rebalance: typeof rebalance === 'undefined' ? undefined : rebalance, band: typeof band === 'undefined' ? undefined : band };${SOURCE_TAG}`;
   let factory;
   try {
     factory = new Function(...SHADOWED, IMPORT_STUB, body);
@@ -317,21 +379,47 @@ export function compileStrategy(code, options = {}) {
   const first = instantiate();
   const schema = first.params && typeof first.params === 'object' ? first.params : {};
   const defaultInd = options.ind || {};
+  const { kind, rebalance, band } = readExports(first);
 
   return {
     meta,
     params: schema,
-    run({ data, params, ind } = {}) {
-      if (!data || !data.c) throw new Error('run() needs { data: Bars }');
+    kind, rebalance, band,
+    run({ data, panel, params, ind } = {}) {
       const resolved = resolveParams(schema, params);
+      if (kind === 'portfolio') {
+        const p = panel || data;
+        if (!p || !Array.isArray(p.symbols) || !Array.isArray(p.c) || !p.t) throw new Error('A portfolio strategy needs a panel: run({ panel })');
+        const mod = instantiate();
+        const copy = copyPanel(p);
+        let out;
+        try { out = withGuardedGlobals(() => mod.strategy({ panel: copy, data: copy, ind: ind || defaultInd, params: resolved, util })); }
+        catch (err) { throw annotate(err); }
+        return toWeights(out, p.symbols.length, p.t.length);
+      }
+      if (!data || !data.c) throw new Error('run() needs { data: Bars }');
       const mod = instantiate();
       const copy = copyBars(data);
       let out;
       try { out = withGuardedGlobals(() => mod.strategy({ data: copy, ind: ind || defaultInd, params: resolved, util })); }
       catch (err) { throw annotate(err); }
-      return toTargets(out, data.c.length);
+      return toSignal(out, data.c.length);
     },
   };
+}
+
+/** kind / rebalance / band exports, validated. */
+function readExports(mod) {
+  const kind = mod.kind == null ? 'single' : mod.kind;
+  if (kind !== 'single' && kind !== 'portfolio') throw new Error(`Unknown strategy kind "${kind}" (use 'portfolio' or leave it out)`);
+  let rebalance = mod.rebalance == null ? 'bar' : mod.rebalance;
+  if (!(REBALANCE.includes(rebalance) || (typeof rebalance === 'number' && rebalance >= 1 && Number.isFinite(rebalance)))) {
+    throw new Error(`Unknown rebalance "${rebalance}" (use 'bar', 'weekly', 'monthly' or a number of bars)`);
+  }
+  if (typeof rebalance === 'number') rebalance = Math.floor(rebalance);
+  const band = mod.band == null ? 0 : +mod.band;
+  if (!(band >= 0)) throw new Error(`band must be a number >= 0, got ${mod.band}`);
+  return { kind, rebalance, band };
 }
 
 /** Attach the user-code line (if any frame points into the strategy) to an error. */
@@ -342,6 +430,52 @@ function annotate(err) {
     if (ln != null) e.strategyLine = ln;
   }
   return e;
+}
+
+/** Order prices (limit / stop) as a Float64Array, null/undefined/junk -> NaN (market). */
+function toPrices(a, n, name) {
+  if (a == null) return undefined;
+  if (!isArr(a)) throw new Error(`strategy(): ${name} must be an array with one price per bar`);
+  if (a.length !== n) throw new Error(`strategy() returned ${a.length} ${name} prices for ${n} bars`);
+  const out = new Float64Array(n);
+  for (let i = 0; i < n; i++) { const x = a[i]; out[i] = x == null || typeof x === 'boolean' ? NaN : +x; }
+  return out;
+}
+
+/**
+ * A single-asset strategy's return value: a target array -> Float64Array; `{ target, limit?, stop?, tif? }`
+ * (section 13) -> the same object shape with Float64Arrays (tif: number or Float64Array, default 1).
+ */
+export function toSignal(out, n) {
+  if (out != null && typeof out === 'object' && !isArr(out) && 'target' in out) {
+    const res = { target: toTargets(out.target, n) };
+    const limit = toPrices(out.limit, n, 'limit'), stop = toPrices(out.stop, n, 'stop');
+    if (limit) res.limit = limit;
+    if (stop) res.stop = stop;
+    if (out.tif != null) {
+      if (isArr(out.tif)) {
+        if (out.tif.length !== n) throw new Error(`strategy() returned ${out.tif.length} tif values for ${n} bars`);
+        res.tif = Float64Array.from(out.tif, (x) => +x);
+      } else res.tif = +out.tif;
+    }
+    return res;
+  }
+  return toTargets(out, n);
+}
+
+/** A portfolio strategy's weights: one Float64Array per symbol, each with one value per bar (NaN = keep). */
+export function toWeights(out, nSym, n) {
+  if (!isArr(out)) throw new Error('A portfolio strategy must return an array with one weight series per symbol');
+  if (out.length !== nSym) throw new Error(`strategy() returned ${out.length} weight series for ${nSym} symbols`);
+  const res = new Array(nSym);
+  for (let k = 0; k < nSym; k++) {
+    const w = out[k];
+    if (!isArr(w)) throw new Error(`strategy(): weights for symbol #${k} must be an array with one value per bar`);
+    if (w.length !== n) throw new Error(`strategy() returned ${w.length} weights for symbol #${k} (${n} bars)`);
+    res[k] = toTargets(w, n);
+    if (res[k] === w) res[k] = w.slice();                  // never hand back the strategy's own buffer twice
+  }
+  return res;
 }
 
 /** Validate and convert a strategy's return value to a Float64Array (NaN = keep previous target). */

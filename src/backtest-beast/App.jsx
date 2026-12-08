@@ -9,9 +9,15 @@
 //   lookahead=1  (with autorun, code tab) also run the look-ahead check
 //   trade=<id>   (with autorun, trades tab) scroll the price chart to that trade
 //   When the autorun sequence has finished, <html data-bb-autorun="done"> is set (for headless screenshots).
+//   mode=portfolio  uni=<universe id> | u=SPY,TLT,binance:BTCUSDT  al=i (intersection)  uint=1w  pit=sp500   (v2, section 12)
+//   adj2=none|difference|ratio (futures source roll adjust)   log=1 (log price axis)   connect=1 (open the BB PIN dialog)
+//   dev builds only: mock=portfolio (synthetic panel), mockbb=wrong (fake BB that refuses the PIN)
 // The market / strategy / params part of the hash follows the settings, so the address bar is always a shareable run.
+//
+// Engine routing (section 16): while the Backtest Beast engine on BB is connected (remote/bb.js), EVERY data load
+// (except reading a local CSV file) and every engine call goes to BB; otherwise the in-browser worker and loaders run.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart3, Code2, Dice5, FileDown, FileUp, ListOrdered, SlidersHorizontal, Waypoints, ShieldCheck, ShieldAlert, Loader2, LineChart } from 'lucide-react';
+import { BarChart3, Code2, Dice5, FileDown, FileUp, ListOrdered, SlidersHorizontal, Waypoints, ShieldCheck, ShieldAlert, Loader2, LineChart, PieChart } from 'lucide-react';
 import Shell from './ui/Shell.jsx';
 import TopBar from './ui/TopBar.jsx';
 import SettingsPanel, { CUSTOM_ID, paramDefaults } from './ui/SettingsPanel.jsx';
@@ -29,6 +35,14 @@ import WalkForwardPanel, { defaultWfForm } from './ui/WalkForwardPanel.jsx';
 import MonteCarloPanel, { DEFAULT_MC_FORM } from './ui/MonteCarloPanel.jsx';
 import { Notice, NeedsRun, Panel, ProgressLine } from './ui/panels.jsx';
 import { Switch, buttonClass, cx, primaryButtonClass } from './ui/controls.jsx';
+import PinDialog, { BBChip } from './ui/BBConnect.jsx';
+import UniversePicker from './ui/UniversePicker.jsx';
+import PortfolioView, { CoverageBanner } from './ui/PortfolioView.jsx';
+import { optionalModule } from './ui/optional.js';
+import {
+  BUILTIN_UNIVERSES, FALLBACK_PORTFOLIO_CODE, isPortfolioCode, presetKind, toUniverse, universeKey, universePresets,
+} from './ui/portfolio-util.js';
+import { BBError, connectBB, reconnectBB, savedSession, whereBB } from './remote/bb.js';
 import { date, num } from './ui/format.js';
 import { tradesToCsv } from './ui/trades-logic.js';
 import {
@@ -51,6 +65,36 @@ const TABS = [
 ];
 const TAB_IDS = new Set(TABS.map((t) => t.id));
 const presetById = (id) => PRESETS.find((p) => p.id === id) || null;
+const presetsOfKind = (mode) => PRESETS.filter((p) => presetKind(p) === (mode === 'portfolio' ? 'portfolio' : 'single'));
+const DEV = !!import.meta.env?.DEV;
+
+/** Strategy fields for a mode: keep the current one when it fits, else the first preset of that kind (or a fallback). */
+function strategyForMode(s, mode) {
+  const p = presetById(s.strategyId);
+  const fits = p ? presetKind(p) === mode : isPortfolioCode(s.code) === (mode === 'portfolio');
+  if (fits && s.code) return {};
+  const first = presetsOfKind(mode)[0];
+  if (first) return { strategyId: first.id, code: first.code, params: paramDefaults(first.params) };
+  return mode === 'portfolio'
+    ? { strategyId: CUSTOM_ID, code: FALLBACK_PORTFOLIO_CODE, params: {} }
+    : { strategyId: 'sma-cross', code: presetById('sma-cross')?.code || PRESETS[0].code, params: paramDefaults((presetById('sma-cross') || PRESETS[0]).params) };
+}
+
+/** Fill a universe given only by id (from the URL) from the presets; keep it when it already has members. */
+function resolveUniverse(u, presets) {
+  if (!u) return null;
+  if (u.members?.length || u.pointInTime && u.name) return u;
+  const p = presets.find((x) => x.id === u.id);
+  return p ? { ...p, members: p.members.map((m) => ({ ...m })) } : u;
+}
+
+/** Bars without funding events when the user turned funding off (cached so the worker / BB can reuse them). */
+const noFunding = new WeakMap();
+function withFunding(bars, on) {
+  if (on || !bars?.funding) return bars;
+  if (!noFunding.has(bars)) noFunding.set(bars, { ...bars, funding: undefined });
+  return noFunding.get(bars);
+}
 const safeCurrency = (c) => (typeof c === 'string' && /^[A-Z]{3}$/.test(c) ? c : 'USD');
 const POPULAR_FLAT = Object.values(POPULAR).flat();
 
@@ -73,11 +117,27 @@ function initialSettings(urlSettings) {
     if (!s.code) s.code = (presetById('sma-cross') || PRESETS[0]).code;
   }
   if (!s.config || typeof s.config !== 'object') s.config = {};
+  // a URL that names a market (and no mode) is a single-asset link; one that names a universe is a portfolio link
+  if (!urlSettings.mode && (urlSettings.symbol || urlSettings.source)) s.mode = 'single';
+  if (!urlSettings.mode && urlSettings.universe) s.mode = 'portfolio';
+  if (s.mode !== 'portfolio') s.mode = 'single';
+  if (s.mode === 'portfolio') {
+    // a single-asset strategy from storage/URL does not run on a panel: switch to a portfolio one
+    const p = presetById(s.strategyId);
+    const fits = p ? presetKind(p) === 'portfolio' : isPortfolioCode(s.code);
+    if (!fits) {
+      const first = presetsOfKind('portfolio')[0];
+      if (first) Object.assign(s, { strategyId: first.id, code: first.code, params: { ...paramDefaults(first.params), ...(urlSettings.params || {}) } });
+      else Object.assign(s, { strategyId: CUSTOM_ID, code: FALLBACK_PORTFOLIO_CODE, params: {} });
+    }
+    s.universe = resolveUniverse(s.universe, BUILTIN_UNIVERSES) || { ...BUILTIN_UNIVERSES.find((u) => u.id === 'asset-classes') };
+  }
   return s;
 }
 
 /** Signature of what research results depend on (market + strategy code + config). */
-const sigOf = (s) => `${barsKey(s)}|${s.code}|${JSON.stringify(toConfig(s))}`;
+const dataKey = (s) => (s.mode === 'portfolio' ? `pf|${universeKey(s.universe)}` : barsKey(s));
+const sigOf = (s) => `${dataKey(s)}|${s.code}|${JSON.stringify(toConfig(s))}`;
 
 export default function App() {
   const url = useMemo(() => readUrlState(), []);
@@ -101,14 +161,39 @@ export default function App() {
   const [mcForm, setMcForm] = useState(DEFAULT_MC_FORM);
   const [focus, setFocus] = useState(null);
   const [logPref, setLogPref] = useState(null); // null = automatic
+  const [priceLog, setPriceLog] = useState(!!url.logPrice);
+  const [universes, setUniverses] = useState(BUILTIN_UNIVERSES);
+
+  // Backtest Beast engine on BB (section 16)
+  const [bb, setBB] = useState({ phase: 'checking', info: null, status: null }); // phase: checking|offline|online|connecting|connected
+  const [bbClient, setBBClient] = useState(null);
+  const [pinOpen, setPinOpen] = useState(!!url.connect);
+  const [pinBusy, setPinBusy] = useState(false);
+  const [pinError, setPinError] = useState(null);
+  const bbRef = useRef(null);
+  bbRef.current = bbClient;
+  const wrongPins = useRef(0);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const barsCache = useRef({ key: null, bars: null });
+  const panelCache = useRef({ key: null, panel: null });
   const csvInput = useRef(null);
   const runSeq = useRef(0);
 
   const onChange = useCallback((patch) => setSettings((s) => ({ ...s, ...patch })), []);
+
+  // ---- engine routing: BB while connected, the browser otherwise ------------------------------------------------
+  const remote = useCallback(() => (bbRef.current?.connected ? bbRef.current : null), []);
+  const call = useCallback((type, payload, onProgress) => {
+    const r = remote();
+    return r ? r.runInWorker(type, payload, onProgress) : runInWorker(type, payload, onProgress);
+  }, [remote]);
+  const findSymbols = useCallback(async (q) => {
+    const r = remote();
+    if (!r) return searchSymbols(q);
+    try { return await r.searchSymbols(q); } catch { return searchSymbols(q); }
+  }, [remote]);
 
   // ---- persistence: hash + localStorage -------------------------------------------------------------------------
   useEffect(() => {
@@ -154,15 +239,52 @@ export default function App() {
     if (s.source === 'csv' && !s.file) throw new Error('Choose a CSV file in the Market section first.');
     setJob('load');
     setProgress(null);
-    setStatus(`Loading ${s.source === 'csv' ? s.file?.name : s.symbol}…`);
-    const bars = await loadBars(
-      { source: s.source, symbol: s.symbol, interval: s.source === 'csv' ? undefined : s.interval, adjusted: s.adjusted !== false, file: s.file },
-      (f, text) => { setProgress(Number.isFinite(f) ? f : null); if (text) setStatus(text); },
-    );
+    const r = s.source === 'csv' ? null : remote(); // a CSV file is always read here, then sent to BB with the job
+    setStatus(`Loading ${s.source === 'csv' ? s.file?.name : s.symbol}${r ? ' on BB' : ''}…`);
+    const q = {
+      source: s.source, symbol: s.symbol, interval: s.source === 'csv' ? undefined : s.interval, adjusted: s.adjusted !== false, file: s.file,
+      ...(s.source === 'futures' ? { adjust: s.adjust || 'difference' } : {}),
+    };
+    const onP = (f, text) => { setProgress(Number.isFinite(f) ? f : null); if (text) setStatus(text); };
+    const bars = r ? await r.loadBars(q, onP) : await loadBars(q, onP);
     if (!bars?.t?.length || bars.t.length < 3) throw new Error(`No usable price data for ${s.symbol || 'this file'}${s.interval ? ` (${s.interval})` : ''}.`);
     barsCache.current = { key, bars };
     return bars;
-  }, []);
+  }, [remote]);
+
+  const ensurePanel = useCallback(async (s) => {
+    const u = toUniverse(s.universe);
+    if (!u || (!u.members.length && !u.pointInTime)) throw new Error('The universe is empty: add symbols or pick a preset in the Universe section.');
+    const key = universeKey(u);
+    if (panelCache.current.key === key && panelCache.current.panel) return panelCache.current.panel;
+    setJob('load');
+    setProgress(null);
+    const r = remote();
+    setStatus(`Loading ${u.pointInTime ? 'point-in-time S&P 500 members' : `${u.members.length} symbols`}${r ? ' on BB' : ''}…`);
+    const onP = (f, text) => { setProgress(Number.isFinite(f) ? f : null); if (text) setStatus(text); };
+    let panel;
+    if (DEV && url.mock === 'portfolio') {
+      const { mockPanel } = await import('./ui/mock-panel.js');
+      panel = mockPanel(u);
+    } else if (r) {
+      panel = await r.loadPanel(u, onP);
+    } else {
+      if (u.pointInTime) throw new Error('The point-in-time S&P 500 needs about 1,000 symbols and runs on BB only. Connect with your PIN (BB chip, top right).');
+      const mod = await optionalModule('../data/panel.js');
+      if (!mod?.loadPanel) throw new Error('Portfolio data loading (data/panel.js) is not part of this build yet.');
+      panel = await mod.loadPanel(u, onP);
+    }
+    if (!panel?.t?.length || !panel.symbols?.length) throw new Error('No usable price data for this universe.');
+    panelCache.current = { key, panel };
+    return panel;
+  }, [remote, url]);
+
+  /** Bars or Panel for the current mode, and the request field that carries it. */
+  const ensureData = useCallback(async (s) => {
+    if (s.mode === 'portfolio') { const panel = await ensurePanel(s); return { data: panel, payload: { panel } }; }
+    const bars = await ensureBars(s);
+    return { data: bars, payload: { bars: withFunding(bars, s.config?.funding !== false) } };
+  }, [ensureBars, ensurePanel]);
 
   const fail = useCallback((e, what) => {
     if (e?.cancelled) { setStatus('Stopped'); return; }
@@ -180,18 +302,22 @@ export default function App() {
     setError(null);
     setCodeErrors([]);
     try {
-      const bars = await ensureBars(s);
+      const portfolio = s.mode === 'portfolio';
+      const { data: bars, payload } = await ensureData(s);
       setJob('run');
       setProgress(null);
-      setStatus(`Running ${bars.symbol} · ${num(bars.t.length, 0)} bars…`);
+      const where = remote() ? ' on BB' : '';
+      setStatus(portfolio
+        ? `Running ${num(bars.symbols.length, 0)} symbols · ${num(bars.t.length, 0)} bars${where}…`
+        : `Running ${bars.symbol} · ${num(bars.t.length, 0)} bars${where}…`);
       const t0 = performance.now();
-      const res = await runInWorker('run', { bars, code: s.code, params: s.params, config: toConfig(s) }, onProg);
+      const res = await call(portfolio ? 'portfolio' : 'run', { ...payload, code: s.code, params: s.params, config: toConfig(s) }, onProg);
       const ms = Math.round(performance.now() - t0);
       const id = ++runSeq.current;
       const p = presetById(s.strategyId);
-      setRun({ res, bars, settings: s, name: p ? p.name : res.meta?.name || 'Custom strategy', id });
+      setRun({ res, bars, settings: s, name: p ? p.name : res.meta?.name || 'Custom strategy', id, kind: portfolio ? 'portfolio' : 'single' });
       setFocus(null);
-      setStatus(`${num(res.endIndex - res.startIndex + 1, 0)} bars · ${num(res.trades.length, 0)} trades · ${ms} ms`);
+      setStatus(`${portfolio ? `${num(bars.symbols.length, 0)} symbols · ` : ''}${num(res.endIndex - res.startIndex + 1, 0)} bars · ${num(res.trades.length, 0)} trades · ${ms} ms${where}`);
       return res;
     } catch (e) {
       fail(e, 'Backtest');
@@ -200,28 +326,29 @@ export default function App() {
       setJob(null);
       setProgress(null);
     }
-  }, [ensureBars, fail, onProg]);
+  }, [ensureData, fail, onProg, call, remote]);
 
   const research = useCallback(async (type, label, payloadFor, onDone) => {
     const s = settingsRef.current;
     setError(null);
     try {
-      const bars = await ensureBars(s);
+      const { data: bars, payload: dataPayload } = await ensureData(s);
       setJob(type);
       setProgress(0);
-      setStatus(`${label}…`);
+      const where = remote() ? ' on BB' : '';
+      setStatus(`${label}${where}…`);
       const t0 = performance.now();
       const payload = payloadFor(s, bars);
-      const res = await runInWorker(type, { bars, code: s.code, params: s.params, config: toConfig(s), ...payload }, onProg);
+      const res = await call(type, { ...dataPayload, code: s.code, params: s.params, config: toConfig(s), ...payload }, onProg);
       onDone(res, s, bars);
-      setStatus(`${label} done in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+      setStatus(`${label} done in ${((performance.now() - t0) / 1000).toFixed(1)} s${where}`);
     } catch (e) {
       fail(e, label);
     } finally {
       setJob(null);
       setProgress(null);
     }
-  }, [ensureBars, fail, onProg]);
+  }, [ensureData, fail, onProg, call, remote]);
 
   const runOptimize = useCallback(() => {
     const f = normalizeOptForm(optFormRef.current, nparamsRef.current);
@@ -249,9 +376,9 @@ export default function App() {
     setError(null);
     setJob('monteCarlo');
     setProgress(0);
-    setStatus('Monte Carlo…');
+    setStatus(`Monte Carlo${remote() ? ' on BB' : ''}…`);
     try {
-      const res = await runInWorker('monteCarlo', { options: { result: { trades: r.res.trades, config: r.res.config }, runs: f.runs, method: f.method, ruinDrawdown: f.ruinDrawdown } }, onProg);
+      const res = await call('monteCarlo', { options: { result: { trades: r.res.trades, config: r.res.config }, runs: f.runs, method: f.method, ruinDrawdown: f.ruinDrawdown } }, onProg);
       setMc({ res, form: f, source, runId: r.id });
       setStatus(`Monte Carlo: ${num(res.runs, 0)} runs of ${num(res.trades, 0)} trades`);
     } catch (e) {
@@ -260,13 +387,13 @@ export default function App() {
       setJob(null);
       setProgress(null);
     }
-  }, [fail, onProg]);
+  }, [fail, onProg, call, remote]);
 
   const runLookAhead = useCallback(() => research('lookAhead', 'Look-ahead check', () => ({ options: { cuts: 12 } }), (res, s) => {
     setLook({ ...res, code: s.code });
   }), [research]);
 
-  const stop = useCallback(() => cancelWorker('Stopped'), []);
+  const stop = useCallback(() => { cancelWorker('Stopped'); bbRef.current?.cancel('Stopped'); }, []);
 
   // refs so the callbacks above read the latest forms without re-creating
   const optFormRef = useRef(optForm); optFormRef.current = optForm;
@@ -279,6 +406,119 @@ export default function App() {
   useEffect(() => {
     if (run && !wfForm) setWfForm(defaultWfForm(run.res.endIndex - run.res.startIndex + 1));
   }, [run, wfForm]);
+
+  // ---- universe presets (data/universes.js when it exists) ----------------------------------------------------------
+  useEffect(() => {
+    let live = true;
+    optionalModule('../data/universes.js').then((mod) => {
+      if (!live) return;
+      const list = universePresets(mod);
+      setUniverses(list);
+      setSettings((s) => (s.universe && !s.universe.members?.length && !s.universe.name ? { ...s, universe: resolveUniverse(s.universe, list) } : s));
+    });
+    return () => { live = false; };
+  }, []);
+
+  // ---- Backtest Beast engine: where is BB, saved session, status polling --------------------------------------------
+  const attachBB = useCallback((c) => {
+    setBBClient(c);
+    setBB((b) => ({ ...b, phase: 'connected', info: c.where ? { ...b.info, ...c.where } : b.info }));
+    c.onChange((st) => {
+      if (st.connected) return;
+      setBBClient((cur) => (cur === c ? null : cur));
+      setBB((b) => ({ ...b, phase: b.info?.online ? 'online' : 'offline', status: null }));
+      if (st.error) {
+        setError(`Backtest Beast: ${st.error.message} Jobs now run in this browser.`);
+        if (st.error.code === 'expired') setPinOpen(true);
+      }
+    });
+  }, []);
+
+  const markDone = useCallback(() => { try { document.documentElement.dataset.bbAutorun = 'done'; } catch { /* no DOM */ } }, []);
+
+  const submitPinRef = useRef(null);
+  const submitPin = useCallback(async (pin) => {
+    setPinBusy(true);
+    setPinError(null);
+    try {
+      if (DEV && url.mockbb) {
+        await new Promise((r) => setTimeout(r, 250));
+        throw new BBError('wrong-pin', 'Wrong PIN.', { attemptsLeft: null });
+      }
+      const c = await connectBB(pin);
+      wrongPins.current = 0;
+      attachBB(c);
+      setPinOpen(false);
+      setStatus('Connected to Backtest Beast: data and jobs now run on BB');
+    } catch (e) {
+      if (e?.code === 'wrong-pin' && e.attemptsLeft == null) {
+        // BB answers 401 without a count: estimate from its documented limit (5 wrong PINs per address per 15 min)
+        wrongPins.current += 1;
+        const left = Math.max(0, 5 - wrongPins.current);
+        e.attemptsLeft = left;
+        e.message = left ? `Wrong PIN. About ${left} ${left === 1 ? 'try' : 'tries'} left before a 15-minute lockout.` : 'Wrong PIN.';
+      }
+      if (e?.code === 'offline') setBB((b) => ({ ...b, phase: 'offline' }));
+      setPinError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setPinBusy(false);
+    }
+  }, [attachBB, url]);
+  submitPinRef.current = submitPin;
+
+  useEffect(() => {
+    let live = true;
+    let client = null;
+    (async () => {
+      if (DEV && url.mockbb) {
+        setBB({ phase: 'online', info: { online: true, threads: 24, ramGB: 128, version: 'dev mock' }, status: null });
+        if (url.connect && url.mockbb === 'wrong') {
+          await new Promise((r) => setTimeout(r, 300));
+          if (live) await submitPinRef.current('1111');
+        }
+        if (live && !url.autorun) markDone();
+        return;
+      }
+      const where = await whereBB();
+      if (!live) return;
+      setBB((b) => ({ ...b, phase: where.online ? 'online' : 'offline', info: where }));
+      if (where.online && savedSession()) {
+        setBB((b) => ({ ...b, phase: 'connecting' }));
+        client = await reconnectBB({ where });
+        if (!live) { client?.close(); return; }
+        if (client) attachBB(client);
+        else setBB((b) => ({ ...b, phase: 'online' }));
+      }
+      if (!url.autorun && url.connect) markDone();
+    })();
+    return () => { live = false; };
+  }, [url, attachBB, markDone]);
+
+  // live machine status while connected; re-check BB's whereabouts now and then while not
+  useEffect(() => {
+    if (DEV && url.mockbb) return undefined;
+    let live = true;
+    const tick = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (bbClient) {
+        try { const st = await bbClient.status(); if (live) setBB((b) => ({ ...b, status: st })); } catch { /* the socket close handler reports real drops */ }
+      } else {
+        const where = await whereBB();
+        if (live) setBB((b) => (b.phase === 'connecting' ? b : { ...b, phase: where.online ? 'online' : 'offline', info: where }));
+      }
+    };
+    if (bbClient) tick();
+    const t = setInterval(tick, bbClient ? 15000 : 60000);
+    return () => { live = false; clearInterval(t); };
+  }, [bbClient, url]);
+
+  const disconnectBB = () => {
+    bbRef.current?.logout();
+    setBBClient(null);
+    setBB((b) => ({ ...b, phase: b.info?.online ? 'online' : 'offline', status: null }));
+    setPinOpen(false);
+    setStatus('Disconnected from Backtest Beast: jobs run in this browser');
+  };
 
   // ---- autorun from the URL -------------------------------------------------------------------------------------
   const autoDone = useRef(false);
@@ -311,12 +551,27 @@ export default function App() {
   const curSig = sigOf(settings);
   const res = run?.res || null;
   const bars = run?.bars || null;
-  const currency = safeCurrency(bars?.currency);
+  const isPf = run?.kind === 'portfolio';
+  const currency = safeCurrency(isPf ? bars?.meta?.[0]?.currency : bars?.currency);
   const times = useMemo(() => (res && bars ? bars.t.subarray(res.startIndex, res.endIndex + 1) : null), [res, bars]);
   const overlays = useMemo(
-    () => (run ? presetOverlays(run.settings.strategyId, res.params || run.settings.params, bars) : []),
-    [run, res, bars],
+    () => (run && !isPf ? presetOverlays(run.settings.strategyId, res.params || run.settings.params, bars) : []),
+    [run, res, bars, isPf],
   );
+  // futures roll adjustment (section 14): where the price history is NOT roll-adjusted
+  const unadjusted = useMemo(() => {
+    if (!bars || isPf || bars.assetClass !== 'future') return null;
+    const kind = bars.adjusted;
+    if (kind === 'difference' || kind === 'ratio') {
+      const from = bars.adjustedFrom;
+      if (!Number.isFinite(from) || from <= bars.t[0]) return null;
+      let i = 0;
+      while (i < bars.t.length && bars.t[i] < from) i++;
+      return { before: i, all: false, note: `Roll-adjusted (${kind}) from ${date(from)}. Older history is the unadjusted front-month stitch and still has roll jumps.` };
+    }
+    return { before: null, all: true, note: 'This series is not roll-adjusted: each contract roll shows up as a price jump.' };
+  }, [bars, isPf]);
+  const showFunding = !isPf && !!bars?.funding && run?.settings?.config?.funding !== false;
   const warnings = useMemo(() => [...(bars?.warnings || []), ...(res?.warnings || [])], [bars, res]);
   // Log equity axis by default when strategy or buy & hold grew more than 10x (the early years flatten otherwise).
   const autoLog = useMemo(() => {
@@ -328,6 +583,17 @@ export default function App() {
   const runStale = run && sigOf(run.settings) + JSON.stringify(run.settings.params) !== curSig + JSON.stringify(settings.params);
 
   const popularName = useMemo(() => POPULAR_FLAT.find((p) => p.symbol === settings.symbol)?.name, [settings.symbol]);
+  const pfMode = settings.mode === 'portfolio';
+  const modePresets = useMemo(() => presetsOfKind(settings.mode), [settings.mode]);
+  const onModeChange = (mode) => {
+    if (mode === settings.mode) return;
+    setSettings((s) => ({
+      ...s, mode, ...strategyForMode(s, mode),
+      universe: mode === 'portfolio' ? s.universe || { ...(universes.find((u) => !u.bbOnly && u.members.length > 2) || universes[0]) } : s.universe,
+    }));
+  };
+  const bbInfo = bb.phase === 'connected' ? { ...(bb.info || {}), ...(bb.status || {}) } : bb.info;
+  const bbJobs = bb.phase === 'connected' ? (Number.isFinite(bb.status?.jobs) ? bb.status.jobs : busy ? 1 : 0) : undefined;
   const sourceLabel = SOURCES[settings.source]?.label?.replace(/\s*\(.*\)$/, '');
 
   // ---- actions ----------------------------------------------------------------------------------------------------
@@ -377,7 +643,9 @@ export default function App() {
     { id: 'mc', label: 'Run Monte Carlo', group: 'Actions', run: () => { setTab('montecarlo'); runMonteCarlo(); } },
     { id: 'look', label: 'Check for look-ahead', group: 'Actions', run: () => { setTab('code'); runLookAhead(); } },
     { id: 'csv', label: 'Upload a CSV', group: 'Actions', run: () => csvInput.current?.click() },
-    ...PRESETS.map((p) => ({ id: `strat-${p.id}`, label: `Strategy: ${p.name}`, group: 'Strategies', run: () => onChange({ strategyId: p.id, code: p.code, params: paramDefaults(p.params) }) })),
+    { id: 'bb', label: bb.phase === 'connected' ? 'Backtest Beast engine: details / disconnect' : 'Connect to the Backtest Beast engine (PIN)', group: 'Actions', run: () => setPinOpen(true) },
+    { id: 'mode', label: pfMode ? 'Switch to single-asset mode' : 'Switch to portfolio mode', group: 'Actions', run: () => onModeChange(pfMode ? 'single' : 'portfolio') },
+    ...modePresets.map((p) => ({ id: `strat-${p.id}`, label: `Strategy: ${p.name}`, group: 'Strategies', run: () => onChange({ strategyId: p.id, code: p.code, params: paramDefaults(p.params) }) })),
     ...TABS.map((t) => ({ id: `tab-${t.id}`, label: `Go to ${t.label}`, group: 'Views', run: () => setTab(t.id) })),
   ];
 
@@ -391,23 +659,37 @@ export default function App() {
   );
 
   const rangeText = res && bars ? `${date(bars.t[res.startIndex])} to ${date(bars.t[res.endIndex])}` : '';
-  const legend = overlays.length > 0 && (
+  const legend = (
     <div className="flex flex-wrap items-center gap-3 text-[11px] text-bb-muted">
       {overlays.map((o) => (
         <span key={o.name} className="inline-flex items-center gap-1.5"><span className="h-[2px] w-3 rounded" style={{ background: o.color }} />{o.name}</span>
       ))}
+      <label className="flex items-center gap-2">Log<Switch checked={priceLog} onChange={setPriceLog} label="Log price scale" /></label>
     </div>
+  );
+  const unadjChip = unadjusted && (
+    <span title={unadjusted.note} className="rounded-[3px] bg-bb-warn/15 px-1 py-px text-[9px] font-semibold uppercase tracking-[0.08em] text-bb-warn">
+      {unadjusted.all ? 'Unadjusted' : `Unadjusted before ${date(bars.t[unadjusted.before])}`}
+    </span>
   );
 
   let content;
   if (tab === 'overview') {
     content = !run ? (
-      busy ? loadingBlock : <EmptyState starters={starters} />
+      busy ? loadingBlock : pfMode ? (
+        <div className="p-3">
+          <NeedsRun action={<button type="button" className={primaryButtonClass} onClick={() => runBacktest()}>Run portfolio</button>}>
+            Portfolio mode: pick a universe and a portfolio strategy on the left, then run. Results show weights over time, each symbol's contribution, member correlations and exposure.
+          </NeedsRun>
+        </div>
+      ) : <EmptyState starters={starters} />
+    ) : isPf ? (
+      <PortfolioView res={res} panel={bars} currency={currency} logScale={logScale} onLogScale={setLogPref} name={run.name} />
     ) : (
       <div className="flex flex-col gap-3 p-3">
-        <KpiTiles metrics={res.metrics} benchmark={res.benchmark} currency={currency} />
-        <Panel title="Price" sub={`${bars.symbol} · ${bars.interval || ''} · ${rangeText} · ${run.name}`} actions={legend} flush bodyClassName="p-1">
-          <PriceChart bars={bars} startIndex={res.startIndex} endIndex={res.endIndex} trades={res.trades} overlays={overlays} height={400} />
+        <KpiTiles metrics={res.metrics} benchmark={res.benchmark} currency={currency} showFunding={showFunding} />
+        <Panel title="Price" sub={<>{`${bars.symbol} · ${bars.interval || ''} · ${rangeText} · ${run.name}`}{unadjChip && <> · {unadjChip}</>}</>} actions={legend} flush bodyClassName="p-1">
+          <PriceChart bars={bars} startIndex={res.startIndex} endIndex={res.endIndex} trades={res.trades} overlays={overlays} height={400} logScale={priceLog} unadjustedBefore={unadjusted?.before ?? null} />
         </Panel>
         <Panel
           title="Equity vs buy & hold"
@@ -426,10 +708,16 @@ export default function App() {
   } else if (tab === 'trades') {
     content = !run ? (
       busy ? loadingBlock : <div className="p-3"><NeedsRun action={<button type="button" className={primaryButtonClass} onClick={() => runBacktest()}>Run backtest</button>}>No trades yet. Run a backtest to list them here.</NeedsRun></div>
+    ) : isPf ? (
+      <div className="flex h-full min-h-[640px] flex-col gap-3 p-3">
+        <div className="min-h-[600px] flex-1">
+          <TradesTable trades={res.trades} currency={currency} />
+        </div>
+      </div>
     ) : (
       <div className="flex h-full min-h-[720px] flex-col gap-3 p-3">
         <Panel title="Price" sub={focus ? 'click a trade to jump to it · double-click the chart to reset' : `${bars.symbol} · click a trade to jump to it`} actions={legend} flush bodyClassName="p-1" className="shrink-0">
-          <PriceChart bars={bars} startIndex={res.startIndex} endIndex={res.endIndex} trades={res.trades} overlays={overlays} height={330} focus={focus} />
+          <PriceChart bars={bars} startIndex={res.startIndex} endIndex={res.endIndex} trades={res.trades} overlays={overlays} height={330} focus={focus} logScale={priceLog} unadjustedBefore={unadjusted?.before ?? null} />
         </Panel>
         <div className="min-h-[320px] flex-1">
           <TradesTable trades={res.trades} bars={bars} currency={currency} onSelectTrade={selectTrade} />
@@ -530,19 +818,35 @@ export default function App() {
       <Shell
         header={
           <TopBar
-            symbol={settings.source === 'csv' ? settings.file?.name || 'CSV' : settings.symbol}
-            name={settings.source === 'csv' ? '' : popularName}
-            sourceLabel={sourceLabel}
-            interval={settings.interval}
+            symbol={pfMode ? settings.universe?.name || 'Portfolio' : settings.source === 'csv' ? settings.file?.name || 'CSV' : settings.symbol}
+            name={pfMode ? (settings.universe?.pointInTime ? 'point-in-time members' : `${num(settings.universe?.members?.length || 0, 0)} symbols`) : settings.source === 'csv' ? '' : popularName}
+            sourceLabel={pfMode ? 'Portfolio' : sourceLabel}
+            interval={pfMode ? settings.universe?.members?.[0]?.interval || '1d' : settings.interval}
             onOpenSearch={() => setMenu(true)}
             onRun={() => runBacktest()}
             onCancel={stop}
             running={busy}
             progress={progress}
             status={status}
+            engine={<BBChip phase={bb.phase} info={bbInfo} jobs={bbJobs} onClick={() => { setPinError(null); setPinOpen(true); }} />}
           />
         }
-        left={<SettingsPanel state={settings} onChange={onChange} sources={SOURCES} popular={POPULAR} presets={PRESETS} paramSchema={preset ? undefined : compiled.params || undefined} onOpenCode={() => setTab('code')} />}
+        left={(
+          <SettingsPanel
+            state={settings}
+            onChange={onChange}
+            sources={SOURCES}
+            popular={POPULAR}
+            presets={modePresets}
+            paramSchema={preset ? undefined : compiled.params || undefined}
+            onOpenCode={() => setTab('code')}
+            mode={settings.mode}
+            onModeChange={onModeChange}
+            universePicker={pfMode ? <UniversePicker universe={settings.universe} presets={universes} onChange={(universe) => onChange({ universe })} bbConnected={bb.phase === 'connected'} /> : null}
+            benchmarkSymbols={pfMode ? (settings.universe?.members || []).map((m) => m.symbol) : []}
+            unadjustedNote={!isPf && unadjusted && run?.settings?.symbol === settings.symbol ? unadjusted.note : null}
+          />
+        )}
         tabs={TABS}
         activeTab={tab}
         onTab={setTab}
@@ -564,13 +868,35 @@ export default function App() {
         open={menu}
         onClose={() => setMenu(false)}
         commands={commands}
-        searchSymbols={searchSymbols}
+        searchSymbols={findSymbols}
         onPickSymbol={(r) => {
           const source = r.source && SOURCES[r.source] ? r.source : 'yahoo';
+          const cur = settingsRef.current;
+          if (cur.mode === 'portfolio') {
+            // portfolio mode: a picked symbol joins the universe
+            const u = cur.universe || { id: 'custom', name: 'Custom', members: [], align: 'union' };
+            const iv = u.members?.[0]?.interval || '1d';
+            if (!u.members?.some((m) => m.symbol === r.symbol && m.source === source)) {
+              onChange({ universe: { ...u, id: u.pointInTime ? 'custom' : `${u.id || 'custom'}*`, name: u.pointInTime ? 'Custom' : u.name, pointInTime: undefined, members: [...(u.pointInTime ? [] : u.members || []), { source, symbol: r.symbol, interval: iv }] } });
+            }
+            setMenu(false);
+            return;
+          }
           const ivs = SOURCES[source].intervals;
-          onChange({ symbol: r.symbol, source, ...(ivs.includes(settingsRef.current.interval) ? {} : { interval: '1d' }) });
+          onChange({ symbol: r.symbol, source, ...(ivs.includes(cur.interval) ? {} : { interval: '1d' }) });
           setMenu(false);
         }}
+      />
+      <PinDialog
+        open={pinOpen}
+        onClose={() => setPinOpen(false)}
+        onSubmit={submitPin}
+        busy={pinBusy}
+        error={pinError}
+        phase={bb.phase}
+        info={bbInfo}
+        jobs={bbJobs}
+        onDisconnect={disconnectBB}
       />
       <input ref={csvInput} type="file" accept=".csv,.txt,text/csv" className="hidden" onChange={onCsvPicked} aria-hidden="true" tabIndex={-1} />
     </>

@@ -188,3 +188,86 @@ Replies `{ id, type: 'progress', done, total }`, `{ id, type: 'result', result }
 - (Adversarial review, 2026-12-07) The strategy gets COPIES of the bars; the engine fills on a private copy. Monte Carlo resamples each trade's return ON EQUITY
   (pnl / equity at entry), not pnlPct. The benchmark never enters on a bar the strategy cannot trade (start at bar 1 when the range starts at 0).
   volTarget stays flat while realized vol is unknown (< 20 returns) or zero. The look-ahead check is a heuristic: many cuts, a fresh strategy instance per run.
+
+# v2 (2026-12-07): portfolios, entry orders, perps funding, futures rolls, survivorship, BB engine
+Owner's goal: the father-in-law (a professional tester) opens khabefox.com/backtest-beast, types a 4-digit PIN, and EVERYTHING runs on
+his PC "BB" (Ryzen 9 3900X 24 threads, 128 GB, 9 TB free on E:). Without the PIN the site runs in the visitor's browser (demo mode).
+
+## 12. Multi-asset: portfolios, rotation, pairs
+- `Universe` = `{ name, members:[{ source, symbol, interval }], align: 'union'|'intersection', pointInTime?: 'sp500' }`.
+- `loadPanel(universe, onProgress) -> Panel` (data/panel.js):
+  `{ symbols:string[], t:Float64Array (aligned timeline), o,h,l,c,v: Float64Array[] (one per symbol, NaN where no bar),
+     alive: Uint8Array[] (1 = the symbol has a real bar at t[i]), member: Uint8Array[]|null (1 = in the index at t[i], point-in-time),
+     meta:[{ symbol, name, source, assetClass, currency, firstTime, lastTime, delisted?:boolean, missing?:boolean }], warnings:string[] }`.
+  Union timeline, NaN for missing bars, never forward-filled in o/h/l/c (the engine marks positions on the last real close).
+- Portfolio strategy format: same file shape as section 2 plus `export const kind = 'portfolio'`, optional
+  `export const rebalance = 'bar'|'weekly'|'monthly'|<number of bars>` (default 'bar') and `export const band = 0` (skip trades smaller than this weight change).
+  `strategy({ panel, ind, params, util })` returns WEIGHTS: an array (one per symbol) of Float64Array (signed fraction of equity per bar,
+  NaN = keep). Weights decided at bar i close execute at bar i+1 open (or close), per symbol, only where `alive` (otherwise the order waits).
+  Gross |w| is scaled down to `leverage` if it exceeds it. Non-members (member = 0) get weight 0 automatically and a warning if the strategy set one.
+- `runPortfolio(panel, weights, config) -> PortfolioResult` (engine/portfolio.js). Same config as section 3 (costs, slippage, borrow, leverage,
+  fillAt, range, fractional, riskFree), stops not supported in portfolios. Delisting: a held symbol whose bars end (or that stops being alive for good)
+  is closed at its last real close times (1 + config.delistReturn, default 0) with a warning. Result = section 3 Result fields plus
+  `weights` (sampled for charts), `contrib:[{symbol, pnl, pnlPct, trades, avgWeight}]`, `turnover`, `grossExposure`, `netExposure` per bar,
+  `benchmark` = equal-weight buy & hold of the alive members, rebalanced monthly (or one chosen symbol via config.benchmarkSymbol).
+- Pairs helpers: `ind.ols(x, y, n) -> { beta, alpha, resid }` (rolling OLS of y on x), `ind.spread(x, y, beta)`; util `rank(values[], i)`,
+  `topK(scores[], k, i)` (indexes of the k best at bar i, NaN ignored).
+- Presets (portfolio): momentum rotation (top-K by 12-1 month return, monthly), dual momentum (SPY / VEU / BIL style), inverse-volatility
+  risk parity, 60/40 rebalanced, pairs z-score mean reversion (rolling OLS hedge), S&P 500 point-in-time momentum top 20 (BB only: needs ~1,000 symbols).
+
+## 13. Entry orders (single-asset)
+`strategy` may return `{ target, limit?, stop?, tif? }` instead of a bare array. `limit`/`stop` are Float64Array prices (NaN = market).
+When target[i] would change the position and limit[i] (or stop[i]) is set, the engine places that order for bars i+1 .. i+tif (default 1, cancel after):
+buy limit fills at min(open, limit) if low <= limit; sell limit at max(open, limit) if high >= limit; buy stop at max(open, stop) if high >= stop;
+sell stop at min(open, stop) if low <= stop. Limit fills get NO slippage; stop fills get slippage. Unfilled -> cancelled, position unchanged,
+the target is retried only when it changes again. If both a limit and a stop are given, the first one touched fills (stop first inside one bar).
+Trades record `entryOrder: 'market'|'limit'|'stop'`.
+
+## 14. Perpetual futures funding and futures rolls
+- Source `binance-perp` (data/binance-perp.js): USD-M perp klines + funding from https://data.binance.vision/data/futures/um/{monthly|daily}/{klines|fundingRate}/<SYM>/...zip
+  (ACAO *, no key; BTC/ETH from 2020-01, SOL from 2020-09). Zips are read with a tiny reader (central directory + DecompressionStream('deflate-raw')),
+  checked against the .CHECKSUM file. Fallback for funding: Deribit public/get_funding_rate_history (BTC from 2019-05). Bars gain
+  `funding: { t: Float64Array, rate: Float64Array }` (event times, rate per event). Engine: at each funding time while a position is open,
+  cash -= signedNotional x rate (longs pay positive rates). Reported as `metrics.fundingPaid` and in trade costs.
+- Futures (data/futures.js): Yahoo continuous `XX=F` is an UNADJUSTED front-month stitch. Roll-adjusted series are built from individual contract
+  months (`ESZ26.CME`, `CLF27.NYM`, `GCG27.CMX` ...; Yahoo serves only LIVE months, expired ones 404). `adjust: 'none'|'difference'|'ratio'`,
+  roll rule per root (table in data/futures.js: ES/NQ quarterly ~8 days before expiry, CL monthly ~3 business days before LTD, GC/SI on active months, ...).
+  History: (1) the last ~1 year of rolls from live Yahoo months, (2) BB archives every live contract month daily from now on (data/futures-archive
+  job), (3) optional one-time Databento import (owner decision). Older history stays UNADJUSTED and is labelled so in the UI.
+  Bars gain `rolls: [{ time, from, to, gap }]` and `adjusted: 'none'|'difference'|'ratio'`. Contract multipliers in the same table (P&L uses them when
+  config.sizing.mode = 'contracts', value = number of contracts, fractional false).
+
+## 15. Survivorship (stocks)
+- Point-in-time S&P 500 membership from fja05680/sp500 (MIT, 1996 - 2026-08, raw.githubusercontent.com, ACAO *), compacted to
+  `{ symbols:[...], spans:{ SYM:[[startMs,endMs],...] } }` by data/sp500.js (cached; refreshed by BB weekly).
+- Prices for members: Yahoo for live tickers. Delisted tickers have NO free verified source (Yahoo 404s TWTR/ATVI/SIVB/LEHMQ/XLNX/CERN).
+  If a Tiingo key is configured ON BB (owner decision), BB fetches delisted EOD prices from Tiingo; otherwise those members are `missing`.
+- Ticker-reuse guard: a member whose index span ends before the current listing's first trade date (Yahoo meta firstTradeDate) is treated as missing
+  (prevents e.g. 2026's new BBBY standing in for the bankrupt 2023 BBBY).
+- Every portfolio result on a point-in-time universe carries `coverage: { members, withPrices, missing:[symbols], biasNote }` and the UI shows a
+  banner when anything is missing: results are biased upward by the missing delisted names.
+
+## 16. BB engine (server) and transport
+- Code: repo folder `bb-engine/` (plain JS for Deno 2.x). It imports the SAME engine/indicators/data/presets modules from src/backtest-beast.
+  `bb-engine/main.js`: Deno.serve HTTP + WebSocket on 127.0.0.1:<port>; `GET /status` (online, version, threads, ramGB, freeRamGB, jobs running,
+  cache size); `POST /auth {pin}` -> `{ token, expires }`; `WS /ws?token=` carries the section-7 protocol (`run, optimize, walkForward, monteCarlo,
+  lookAhead`, plus `portfolio`, `loadBars`, `loadPanel`, `searchSymbols`, `cancel`) with progress streaming. Bars/panels are loaded ON BB (no CORS,
+  all sources incl. Yahoo direct with UA "Mozilla/5.0", Binance vision zips, Deribit, Tiingo if a key file exists) and cached on disk
+  (E:\backtest-beast\cache, one file per source|symbol|interval, incremental tail updates). Results stream back as JSON; big arrays as base64 Float64.
+- Compute: a pool of Deno Workers (threads - 2) created with `deno: { permissions: 'none' }` (no file, net, env, run access) runs strategy code;
+  optimize / walk-forward / Monte Carlo / portfolio sweeps are split across the pool. Per-job wall limit (default 30 min, configurable), cancellable.
+- Auth: PIN stored as PBKDF2-SHA256 (200k iterations, random salt) in E:\backtest-beast\config\pin.json; constant-time compare.
+  Rate limit: 5 wrong PINs per IP per 15 min, then that IP waits 15 min; 20 wrong PINs in total per hour locks auth for 1 hour.
+  Tokens: 32 random bytes, 12 h, kept in memory (restart = log in again). Every WS message needs a valid token.
+- Exposure: BB opens NO inbound port. `cloudflared tunnel --url http://127.0.0.1:<port>` (Cloudflare quick tunnel, no account) runs as a child
+  process; when it prints its https://*.trycloudflare.com URL, the server announces it: `POST https://khabefox.com/api/bb/announce`
+  with header `x-bb-runner-key` (secret kept only on BB and in the Netlify env as a SHA-256 hash). If cloudflared dies, it is restarted and re-announced.
+- Netlify function `netlify/functions/bb.mjs` (+ `/api/bb/*` lines in public/_redirects): `POST /api/bb/announce` (runner key, stores
+  `{ url, threads, ramGB, version, at }` in Netlify Blobs store `bb-engine`, strong consistency), `GET /api/bb/where` -> that record + `online`
+  (announced or heartbeat within 3 min). BB heartbeats every 60 s.
+- Website transport (src/backtest-beast/remote/): `connectBB(pin)` -> fetch /api/bb/where, POST <url>/auth, open WS; `bbClient` exposes the same
+  promise API as engine/client.js (`runInWorker(type, payload, onProgress)`, `cancel`) plus `loadBars`, `loadPanel`, `searchSymbols`, `status()`.
+  The app switches every call to bbClient while connected (token in sessionStorage). TopBar shows a BB chip: online/offline, threads, RAM, jobs.
+- Install on BB (bb-engine/install.ps1, run once by the lead over ssh): Deno + cloudflared (official signed builds), a low-privilege local user
+  `bbengine` that owns only E:\backtest-beast, a scheduled task at boot running the server as that user, BelowNormal priority NOT used
+  (the owner wants the full machine for his jobs), firewall unchanged (no inbound rule).

@@ -37,7 +37,11 @@ const TILES = [
   { key: 'winRate', label: 'Win rate', value: (m) => pct(m.winRate, 1), sub: (m) => (isNum(m.payoffRatio) ? `payoff ${num(m.payoffRatio, 2)}` : '') },
   { key: 'profitFactor', label: 'Profit factor', value: (m) => ratio(m.profitFactor), sub: (m, cur) => (isNum(m.expectancy) ? `${money(m.expectancy, cur, 2)} / trade` : isNum(m.expectancyPct) ? `${pct(m.expectancyPct, 2, true)} / trade` : '') },
   { key: 'trades', label: 'Trades', value: (m) => num(m.trades, 0), sub: (m) => (isNum(m.avgBarsHeld) ? `avg ${num(m.avgBarsHeld, 1)} bars` : '') },
-  { key: 'exposurePct', label: 'Exposure', value: (m) => pct(m.exposurePct, 1), sub: () => 'time in market' },
+  {
+    key: 'exposurePct', label: 'Exposure', value: (m) => pct(m.exposurePct, 1),
+    // perps (section 14): metrics.fundingPaid > 0 = paid, < 0 = received
+    sub: (m, cur, _b, o) => (o.showFunding && isNum(m.fundingPaid) ? `funding ${m.fundingPaid >= 0 ? 'paid' : 'received'} ${money(Math.abs(m.fundingPaid), cur, 0)}` : 'time in market'),
+  },
   { key: 'sqn', label: 'SQN', value: (m) => num(m.sqn, 2), sub: (m) => sqnLabel(m.sqn) },
   { key: 'psr', label: 'PSR', value: (m) => pct(m.psr, 1), sub: () => 'P(Sharpe > 0)' },
 ];
@@ -45,10 +49,11 @@ const TILES = [
 const toneClass = (x) => (!isNum(x) || x === 0 ? 'text-bb-text' : x > 0 ? 'text-bb-up' : 'text-bb-down');
 
 /**
- * @param {{ metrics?:object|null, benchmark?:object|null, currency?:string }} props
+ * @param {{ metrics?:object|null, benchmark?:object|null, currency?:string, showFunding?:boolean }} props
  *   benchmark: buy & hold Metrics (or Result.benchmark, whose .metrics is used).
+ *   showFunding: perp data with funding on: the Exposure tile shows metrics.fundingPaid.
  */
-export default function KpiTiles({ metrics, benchmark, currency = 'USD' }) {
+export default function KpiTiles({ metrics, benchmark, currency = 'USD', showFunding = false }) {
   const m = metrics || null;
   const b = (benchmark && benchmark.metrics) || benchmark || null;
   const empty = !m;
@@ -94,7 +99,7 @@ export default function KpiTiles({ metrics, benchmark, currency = 'USD' }) {
             better = d;
           }
         }
-        const sub = m && t.sub ? t.sub(m, currency, b) : '';
+        const sub = m && t.sub ? t.sub(m, currency, b, { showFunding }) : '';
         return (
           <div key={t.key} className="min-w-0 bg-bb-panel px-3 py-2">
             <p className="truncate text-[11px] font-medium text-bb-muted">{t.label}</p>

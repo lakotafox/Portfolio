@@ -9,15 +9,43 @@
 // value memoized at module level on the full series cannot hide the look-ahead from the truncated runs.
 
 import { compileStrategy } from './strategy-runtime.js';
+import { isPanel } from './portfolio.js';
 
 const FIELDS = ['t', 'o', 'h', 'l', 'c', 'v'];
+const PANEL_FIELDS = ['o', 'h', 'l', 'c', 'v', 'alive', 'member'];
 export const EVERY_BAR_BELOW = 300;
 
-/** Bars restricted to the first k rows (subarray views, no copying). */
+const head = (a, k) => (a.subarray ? a.subarray(0, k) : a.slice(0, k));
+
+/** Bars restricted to the first k rows (subarray views, no copying). Funding events after the last kept bar are dropped. */
 export function truncateBars(bars, k) {
   const out = { ...bars };
-  for (const f of FIELDS) if (bars[f]) out[f] = bars[f].subarray ? bars[f].subarray(0, k) : bars[f].slice(0, k);
+  for (const f of FIELDS) if (bars[f]) out[f] = head(bars[f], k);
+  if (bars.funding && bars.funding.t && k > 0) {
+    const last = bars.t[k - 1];
+    let m = 0;
+    while (m < bars.funding.t.length && bars.funding.t[m] <= last) m++;
+    out.funding = { ...bars.funding, t: head(bars.funding.t, m), rate: head(bars.funding.rate, m) };
+  }
   return out;
+}
+
+/** Panel restricted to the first k rows of the timeline (every per-symbol array cut the same way). */
+export function truncatePanel(panel, k) {
+  const out = { ...panel, t: head(panel.t, k) };
+  for (const f of PANEL_FIELDS) if (Array.isArray(panel[f])) out[f] = panel[f].map((a) => (a ? head(a, k) : a));
+  return out;
+}
+
+/** The comparable series of a strategy output: targets, order prices, or one weight series per symbol. */
+function outputSeries(out, symbols) {
+  if (ArrayBuffer.isView(out)) return [['target', out]];
+  if (Array.isArray(out)) return out.map((w, k) => [symbols ? `weight of ${symbols[k]}` : `weight #${k}`, w]);
+  const list = [['target', out.target]];
+  if (out.limit) list.push(['limit price', out.limit]);
+  if (out.stop) list.push(['stop price', out.stop]);
+  if (out.tif && ArrayBuffer.isView(out.tif)) list.push(['tif', out.tif]);
+  return list;
 }
 
 /** Same value? NaN equals NaN; tiny float noise (1e-9 relative) is tolerated. */
@@ -68,18 +96,25 @@ export function cutPoints(n, { cuts = 6, randomCuts = 48, seed = 1 } = {}) {
 export function lookAheadCheck(bars, code, params = {}, options = {}, onProgress) {
   const { ind } = options;
   const compiled = typeof code === 'string' ? compileStrategy(code, { ind }) : code;
-  const n = bars.c.length;
-  const full = compiled.run({ data: bars, params, ind });
+  const panel = isPanel(bars);
+  const n = bars.t.length;
+  const full = outputSeries(compiled.run({ data: bars, params, ind }), panel ? bars.symbols : null);
 
   const points = cutPoints(n, options);
-  let firstBad = -1, badCut = -1, badA = 0, badB = 0;
+  let firstBad = -1, badCut = -1, badA = 0, badB = 0, badName = 'target';
   for (let j = 0; j < points.length; j++) {
     const k = points[j];
-    const part = compiled.run({ data: truncateBars(bars, k), params, ind });
-    for (let i = 0; i < k; i++) {
-      if (!same(part[i], full[i])) {
-        if (firstBad < 0 || i < firstBad) { firstBad = i; badCut = k; badA = full[i]; badB = part[i]; }
-        break;
+    const part = outputSeries(compiled.run({ data: panel ? truncatePanel(bars, k) : truncateBars(bars, k), params, ind }), panel ? bars.symbols : null);
+    for (let m = 0; m < full.length; m++) {
+      const name = full[m][0], fa = full[m][1];
+      const hit = part.find((x) => x[0] === name);
+      const pa = hit ? hit[1] : null;
+      for (let i = 0; i < k; i++) {
+        const pv = pa ? pa[i] : NaN;
+        if (!same(pv, fa[i])) {
+          if (firstBad < 0 || i < firstBad) { firstBad = i; badCut = k; badA = fa[i]; badB = pv; badName = name; }
+          break;
+        }
       }
     }
     if (onProgress) onProgress(j + 1, points.length);
@@ -93,7 +128,7 @@ export function lookAheadCheck(bars, code, params = {}, options = {}, onProgress
   }
   return {
     ok: false, heuristic: true, firstBadIndex: firstBad, cutsChecked: points.length,
-    detail: `The target at bar ${firstBad} is ${badA} on the full series but ${badB} when the data stops at bar ${badCut - 1}: ` +
+    detail: `The ${badName} at bar ${firstBad} is ${badA} on the full series but ${badB} when the data stops at bar ${badCut - 1}: ` +
       'the strategy reads bars from the future (e.g. a negative shift, data[i + 1], or statistics over the whole series). ' +
       `(Heuristic check, ${how}.)`,
   };

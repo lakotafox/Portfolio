@@ -1,12 +1,14 @@
 import { useMemo, useRef, useState, useEffect, useCallback } from 'react';
 import { ArrowUp, ArrowDown, Download } from 'lucide-react';
-import { COLUMNS, EXIT_REASONS, filterTrades, sortTrades, summarize, tradesToCsv, windowRange } from './trades-logic.js';
+import { columnsFor, EXIT_REASONS, filterTrades, sortTrades, summarize, tradesToCsv, windowRange } from './trades-logic.js';
 import { num, pct, money, price, dateTime, tone } from './format.js';
 
 const ROW_H = 26;
 const HEAD_H = 28;
-const COLS = '48px 52px 124px 92px 124px 92px 84px 92px 76px 76px 56px 68px 68px 92px';
-const TOTAL_W = 1140;
+const WIDTH = {
+  id: 48, side: 52, symbol: 84, entryTime: 124, entryPrice: 92, entryOrder: 60, exitTime: 124, exitPrice: 92, units: 84, pnl: 92, pnlPct: 76,
+  costs: 76, barsHeld: 56, mae: 68, mfe: 68, exitReason: 92,
+};
 const RIGHT = new Set(['id', 'entryPrice', 'exitPrice', 'units', 'pnl', 'pnlPct', 'costs', 'barsHeld', 'mae', 'mfe']);
 const toneCls = { up: 'text-[var(--bb-up)]', down: 'text-[var(--bb-down)]', neutral: 'text-[var(--bb-muted)]' };
 
@@ -28,6 +30,8 @@ function Cell({ t, k, currency }) {
     case 'mae': return pct(t.mae, 2);
     case 'mfe': return pct(t.mfe, 2);
     case 'exitReason': return <span className="text-[var(--bb-muted)]">{t.exitReason}</span>;
+    case 'symbol': return <span className="font-bb-mono text-[var(--bb-text)]">{t.symbol ?? ''}</span>;
+    case 'entryOrder': return <span className={t.entryOrder && t.entryOrder !== 'market' ? 'text-[var(--bb-text)]' : 'text-[var(--bb-muted)]'}>{t.entryOrder ?? ''}</span>;
     default: return null;
   }
 }
@@ -41,6 +45,9 @@ export default function TradesTable({ trades = [], bars, currency = 'USD', onSel
   const [viewH, setViewH] = useState(400);
   const scroller = useRef(null);
 
+  const COLUMNS = useMemo(() => columnsFor(trades), [trades]);
+  const COLS = COLUMNS.map((c) => `${WIDTH[c.key] || 80}px`).join(' ');
+  const TOTAL_W = COLUMNS.reduce((a, c) => a + (WIDTH[c.key] || 80), 0);
   const rows = useMemo(() => sortTrades(filterTrades(trades, filters), sort.key, sort.dir), [trades, filters, sort]);
   const sum = useMemo(() => summarize(rows), [rows]);
 

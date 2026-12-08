@@ -21,6 +21,19 @@ export const SOURCES = {
     intradayLimitDays: { '1m': 7, '2m': 60, '5m': 60, '15m': 60, '30m': 60, '1h': 730 },
     assetClasses: ['equity', 'etf', 'index', 'fx', 'future', 'crypto'], example: 'SPY',
   },
+  'binance-perp': {
+    label: 'Binance perpetual (USD-M)',
+    intervals: ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '8h', '12h', '1d', '3d', '1w', '1M'],
+    history: 'Perpetual futures from the public archive data.binance.vision (BTC and ETH from 2019-09/2020-01, others from their listing), with funding rates every 8 hours. Funding for the newest days comes from Deribit (BTC, ETH). Capped at 1,000,000 bars (newest kept).',
+    assetClasses: ['crypto'], example: 'BTCUSDT', funding: true,
+  },
+  futures: {
+    label: 'Futures (roll-adjusted)',
+    intervals: ['1d', '1h', '30m', '15m', '5m', '1w', '1M'],
+    history: 'ES NQ CL GC SI NG ZN ZB ZC 6E. Daily bars are roll-adjusted (difference or ratio) for the recent past from live contract months; older history is the unadjusted front month and is labelled so. Other intervals are unadjusted.',
+    adjustModes: ['difference', 'ratio', 'none'],
+    assetClasses: ['future'], example: 'ES',
+  },
   csv: {
     label: 'CSV file',
     intervals: [], // inferred from the data

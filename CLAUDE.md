@@ -113,3 +113,10 @@ Grinding through the 10-course IBM AI Developer cert on Coursera. Goal is to fin
   period1=0), and send the plain "Mozilla/5.0" User-Agent (a full Chrome UA string gets 429).
 - Strategy code runs in a Web Worker emitted to /assets/bb-worker/ with its own CSP in public/_headers (no network, no nested workers).
 - Headless screenshots: URL hash `#tab=<tab>&autorun=1[&lookahead=1]`, page sets html[data-bb-autorun="done"] when finished.
+- v2 (2026-12-08): portfolios/rotation/pairs, limit/stop entries, perp funding (data.binance.vision + Deribit), futures rolls,
+  S&P 500 point-in-time (fja05680/sp500), and the BB ENGINE: `bb-engine/` (Deno) runs on BB (E:\backtest-beast, user bbengine,
+  task "Backtest Beast engine" -> E:\backtest-beast\run-engine.cmd, port 8797 on 127.0.0.1 only, Cloudflare quick tunnel,
+  announces its URL to /api/bb/announce = netlify/functions/bb.mjs, Blobs store bb-engine, env BB_RUNNER_KEY_SHA256).
+  The site's PIN dialog connects through /api/bb/where. PIN and runner key live only on BB (E:\backtest-beast\config).
+  Install gotchas: icacls /T with (OI)(CI) leaves FILES with empty ACLs (reset children instead); Register-ScheduledTask
+  for another user with S4U is refused over ssh and hangs under SYSTEM, so the task uses a Windows-stored password.

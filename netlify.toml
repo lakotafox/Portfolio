@@ -31,6 +31,20 @@
   status = 200
   force = true
 
+# Backtest Beast engine directory: BB announces its tunnel URL, the site asks where BB is.
+# (public/_redirects is what production serves; kept here as documentation.)
+[[redirects]]
+  from = "/api/bb/announce"
+  to = "/.netlify/functions/bb/announce"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/bb/where"
+  to = "/.netlify/functions/bb/where"
+  status = 200
+  force = true
+
 # Plant Identifier app: clean URL -> its static folder (mirrors /redwoods).
 [[redirects]]
   from = "/plant-id"

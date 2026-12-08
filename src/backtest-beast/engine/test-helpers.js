@@ -59,3 +59,29 @@ export const indStub = {
     return out;
   },
 };
+
+/**
+ * Build a Panel (section 12) from per-symbol close (and optional open/high/low) arrays. NaN closes = no bar
+ * (alive 0). Daily crypto timeline from T0 unless `t` is given.
+ * @param {{symbols:string[], c:number[][], o?:number[][], h?:number[][], l?:number[][], t?:number[], member?:number[][]|null}} cols
+ */
+export function mkPanel({ symbols, c, o, h, l, t, member = null }, extra = {}) {
+  const n = c[0].length;
+  const F = (a) => Float64Array.from(a);
+  const O = symbols.map((_, k) => F(o ? o[k] : c[k]));
+  const C = symbols.map((_, k) => F(c[k]));
+  return {
+    symbols: symbols.slice(),
+    t: F(t || Array.from({ length: n }, (_, i) => T0 + i * DAY)),
+    o: O, c: C,
+    h: symbols.map((_, k) => F(h ? h[k] : C[k].map((x, i) => Math.max(x, O[k][i])))),
+    l: symbols.map((_, k) => F(l ? l[k] : C[k].map((x, i) => Math.min(x, O[k][i])))),
+    v: symbols.map(() => new Float64Array(n).fill(1)),
+    alive: symbols.map((_, k) => Uint8Array.from(C[k], (x) => (x === x ? 1 : 0))),
+    member: member ? member.map((m) => Uint8Array.from(m)) : null,
+    meta: symbols.map((s) => ({ symbol: s, name: s, source: 'csv', assetClass: 'crypto', currency: 'USD' })),
+    interval: '1d',
+    warnings: [],
+    ...extra,
+  };
+}

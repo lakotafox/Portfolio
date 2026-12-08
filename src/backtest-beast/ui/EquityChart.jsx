@@ -16,10 +16,10 @@ const GAP = 10;
 
 /**
  * @param {{ times: ArrayLike<number>, equity: ArrayLike<number>, benchmark?: ArrayLike<number>|null,
- *   drawdown?: ArrayLike<number>|null, logScale?: boolean, height?: number }} props
+ *   drawdown?: ArrayLike<number>|null, logScale?: boolean, height?: number, benchmarkLabel?: string }} props
  *   drawdown is a fraction <= 0 per point (equity / running peak - 1), as engine/backtest.js produces.
  */
-export default function EquityChart({ times, equity, benchmark = null, drawdown = null, logScale = false, height = 380 }) {
+export default function EquityChart({ times, equity, benchmark = null, drawdown = null, logScale = false, height = 380, benchmarkLabel = 'Buy & hold' }) {
   const n = equity?.length ?? 0;
   const [boxRef, size] = useMeasure();
   const uid = useId().replace(/:/g, '');
@@ -209,7 +209,7 @@ export default function EquityChart({ times, equity, benchmark = null, drawdown 
             {hasBench && (
               <>
                 <Key color="var(--bb-muted)" width={1.25} />
-                <span style={{ marginLeft: -10 }}>Buy &amp; hold <b style={rv}>{num(benchmark[hi], 2)}</b> <Pct v={benchmark[hi] / b0 - 1} /></span>
+                <span style={{ marginLeft: -10 }}>{benchmarkLabel} <b style={rv}>{num(benchmark[hi], 2)}</b> <Pct v={benchmark[hi] / b0 - 1} /></span>
               </>
             )}
             <span>DD <b style={{ ...rv, color: dd[hi] < 0 ? 'var(--bb-down)' : 'var(--bb-text)' }}>{pct(dd[hi], 2)}</b></span>

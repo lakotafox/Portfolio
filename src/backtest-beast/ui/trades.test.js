@@ -44,3 +44,13 @@ test('windowRange', () => {
   expect(windowRange(2000, 100, 20, 1000, 2)).toEqual([98, 107]);
   expect(windowRange(0, 100, 20, 3, 2)).toEqual([0, 3]);
 });
+
+test('v2 columns: symbol and entry order appear only when trades carry them', async () => {
+  const { columnsFor } = await import('./trades-logic.js');
+  expect(columnsFor(T).some((c) => c.key === 'entryOrder')).toBe(false);
+  const v2 = [mk(1, 1, 10, 'signal', { symbol: 'SPY', entryOrder: 'limit' })];
+  expect(columnsFor(v2).map((c) => c.key).slice(0, 6)).toEqual(['id', 'side', 'symbol', 'entryTime', 'entryPrice', 'entryOrder']);
+  const lines = tradesToCsv(v2).trimEnd().split('\n');
+  expect(lines[0]).toBe('id,side,symbol,entry_time,entry_price,entry_order,exit_time,exit_price,units,pnl,pnl_pct,costs,bars_held,mae_pct,mfe_pct,exit_reason');
+  expect(lines[1]).toBe('1,long,SPY,2024-01-01 00:00:00,100,limit,2024-01-02 00:00:00,101,1,10,10,0.5,1,-1,2,signal');
+});

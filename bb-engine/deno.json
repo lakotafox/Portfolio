@@ -1,0 +1,9 @@
+{
+  "unstable": ["worker-options"],
+  "tasks": {
+    "start": "deno run --unstable-worker-options --no-prompt --allow-net --allow-sys=systemMemoryInfo --allow-read --allow-write=./cache,./logs --allow-run main.js",
+    "dev": "deno run --unstable-worker-options --no-prompt --allow-net --allow-sys=systemMemoryInfo --allow-read --allow-write=./cache,./logs main.js --no-tunnel",
+    "set-pin": "deno run --allow-read --allow-write=./config set-pin.js",
+    "smoke": "deno run --allow-net --allow-read smoke.js"
+  }
+}

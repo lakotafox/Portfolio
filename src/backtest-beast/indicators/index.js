@@ -319,3 +319,55 @@ export function obv(c, v) {
   }
   return out;
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Pairs helpers (CONTRACT.md section 12)
+
+/**
+ * Rolling OLS of y on x over the last n bars: y = alpha + beta * x + resid.
+ * beta = cov(x, y) / var(x), alpha = mean(y) - beta * mean(x), resid[i] = y[i] - (alpha[i] + beta[i] * x[i]) (the
+ * residual of bar i under the fit that includes bar i: no look-ahead). NaN while warming up, for any window that
+ * contains a NaN, and where x does not vary in the window. Sums are taken around the window's first value
+ * (shifted data), so large price levels do not cancel out.
+ * @param {F64} x
+ * @param {F64} y
+ * @param {number} n  window, >= 2
+ * @returns {{beta:F64, alpha:F64, resid:F64}}
+ */
+export function ols(x, y, n) {
+  checkN(n);
+  if (n < 2) throw new RangeError(`n must be an integer >= 2, got ${n}`);
+  const len = checkSameLength(x, y);
+  const beta = nanArray(len), alpha = nanArray(len), resid = nanArray(len);
+  for (let i = n - 1; i < len; i++) {
+    const x0 = x[i - n + 1], y0 = y[i - n + 1];
+    let sx = 0, sy = 0, sxx = 0, sxy = 0, ok = true;
+    for (let j = i - n + 1; j <= i; j++) {
+      const a = x[j] - x0, b = y[j] - y0;
+      if (a !== a || b !== b) { ok = false; break; }
+      sx += a; sy += b; sxx += a * a; sxy += a * b;
+    }
+    if (!ok) continue;
+    const vx = sxx - (sx * sx) / n;
+    if (!(vx > 1e-12 * Math.max(1, sxx))) continue;
+    const bt = (sxy - (sx * sy) / n) / vx;
+    const al = y0 + sy / n - bt * (x0 + sx / n);
+    beta[i] = bt; alpha[i] = al; resid[i] = y[i] - (al + bt * x[i]);
+  }
+  return { beta, alpha, resid };
+}
+
+/**
+ * Hedged spread of a pair: spread[i] = y[i] - beta[i] * x[i] (beta an array, e.g. ols(x, y, n).beta, or a number).
+ * @param {F64} x
+ * @param {F64} y
+ * @param {F64|number} beta
+ * @returns {F64}
+ */
+export function spread(x, y, beta) {
+  const len = checkSameLength(x, y), out = nanArray(len);
+  const arr = typeof beta !== 'number';
+  if (arr && beta.length !== len) throw new RangeError('input arrays must have the same length');
+  for (let i = 0; i < len; i++) out[i] = y[i] - (arr ? beta[i] : beta) * x[i];
+  return out;
+}

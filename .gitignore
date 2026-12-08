@@ -32,3 +32,8 @@ build/
 temp/
 # Local Netlify folder
 .netlify
+
+# Backtest Beast engine local state (PIN hash, runner key, data cache) never goes in git
+bb-engine/config/
+bb-engine/cache/
+bb-engine/logs/

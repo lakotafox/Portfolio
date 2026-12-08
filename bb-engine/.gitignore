@@ -1,0 +1,4 @@
+# runtime data when the engine runs from this folder (on BB it lives in E:\backtest-beast)
+cache/
+config/
+logs/

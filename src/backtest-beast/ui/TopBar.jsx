@@ -8,9 +8,10 @@ import { pct } from './format.js';
 
 /**
  * @param {{ symbol?:string, name?:string, sourceLabel?:string, interval?:string, onOpenSearch?:()=>void,
- *   onRun?:()=>void, onCancel?:()=>void, running?:boolean, progress?:number|null, status?:string }} props
+ *   onRun?:()=>void, onCancel?:()=>void, running?:boolean, progress?:number|null, status?:string, engine?:any }} props
+ *   engine: the Backtest Beast engine chip (ui/BBConnect.jsx BBChip), shown left of Run.
  */
-export default function TopBar({ symbol, name, sourceLabel, interval, onOpenSearch, onRun, onCancel, running = false, progress = null, status }) {
+export default function TopBar({ symbol, name, sourceLabel, interval, onOpenSearch, onRun, onCancel, running = false, progress = null, status, engine = null }) {
   const mod = isMac() ? '⌘' : 'Ctrl';
   const latest = useRef({ onOpenSearch, onRun, running });
   latest.current = { onOpenSearch, onRun, running };
@@ -81,6 +82,7 @@ export default function TopBar({ symbol, name, sourceLabel, interval, onOpenSear
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
+        {engine}
         {running && onCancel && (
           <button type="button" onClick={onCancel} className={buttonClass}>
             <Square aria-hidden="true" className="h-3 w-3" />

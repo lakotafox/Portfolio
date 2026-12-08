@@ -2,15 +2,24 @@
 import { loadBinance, listBinanceSymbols } from './binance.js';
 import { loadCoinbase } from './coinbase.js';
 import { loadYahoo, searchYahoo } from './yahoo.js';
+import { loadBinancePerp } from './binance-perp.js';
+import { loadFutures } from './futures.js';
 import { parseCsv } from './csv.js';
 import { searchPresets } from './symbols.js';
 
 export { SOURCES, POPULAR } from './symbols.js';
 export { parseCsv } from './csv.js';
+export { loadBinancePerp, listPerpMonths } from './binance-perp.js';
+export { loadFutures, FUTURES_ROOTS } from './futures.js';
+export { loadPanel } from './panel.js';
+export { UNIVERSES, UNIVERSE_LIST, getUniverse } from './universes.js';
+export { loadSp500, membersOn } from './sp500.js';
 
 /**
  * Load bars from a source. The returned Bars may carry an extra `warnings: string[]`.
- * @param {{source:'binance'|'coinbase'|'yahoo'|'csv', symbol?:string, interval?:string, from?:number|null, to?:number|null, adjusted?:boolean, file?:File|Blob|string}} q
+ * @param {{source:'binance'|'coinbase'|'yahoo'|'csv'|'binance-perp'|'futures', symbol?:string, interval?:string, from?:number|null, to?:number|null, adjusted?:boolean,
+ *   adjust?:'none'|'difference'|'ratio', funding?:boolean, file?:File|Blob|string}} q
+ * `adjust` is for source 'futures' (default 'difference'), `funding` for 'binance-perp' (default true).
  * @param {(fraction:number, text:string)=>void} [onProgress]
  * @param {{fetch?:Function, sleep?:Function, now?:()=>number}} [deps] test hooks (mock fetch, no real waiting)
  * @returns {Promise<object>} Bars
@@ -32,6 +41,8 @@ export async function loadBars(q, onProgress = () => {}, deps = {}) {
   if (source === 'binance') return loadBinance(q, onProgress, deps);
   if (source === 'coinbase') return loadCoinbase(q, onProgress, deps);
   if (source === 'yahoo') return loadYahoo(q, onProgress, deps);
+  if (source === 'binance-perp') return loadBinancePerp(q, onProgress, deps);
+  if (source === 'futures') return loadFutures(q, onProgress, deps);
   throw new Error(`unknown source: ${source}`);
 }
 

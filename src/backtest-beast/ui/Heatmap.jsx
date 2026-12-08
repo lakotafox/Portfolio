@@ -7,12 +7,16 @@ import { num } from './format.js';
 import { clamp, divergingFill, sequentialFill, useMeasure } from './chart-utils.js';
 
 const LABEL_W = 56;
+/** Axis label: numbers formatted, strings (e.g. tickers) as they are. */
+const lab = (v) => (typeof v === 'string' ? v : num(v, Number.isInteger(v) ? 0 : 2));
 
 /**
  * @param {{ xLabel?:string, yLabel?:string, xs:number[], ys?:number[], values:(number|null)[][],
- *   format?:(v:number)=>string, selected?:{x:number,y:number}|null, onPick?:(x:number, y:number)=>void, maxHeight?:number }} props
+ *   format?:(v:number)=>string, selected?:{x:number,y:number}|null, onPick?:(x:number, y:number)=>void, maxHeight?:number,
+ *   diverging?:boolean }} props
+ *   xs / ys may also be strings (shown as they are). diverging: always colour around 0 (e.g. correlations).
  */
-export default function Heatmap({ xLabel = '', yLabel = '', xs = [], ys = [], values = [], format = (v) => num(v, 2), selected = null, onPick, maxHeight = 440 }) {
+export default function Heatmap({ xLabel = '', yLabel = '', xs = [], ys = [], values = [], format = (v) => num(v, 2), selected = null, onPick, maxHeight = 440, diverging = false }) {
   const [boxRef, size] = useMeasure();
   const [hover, setHover] = useState(null); // { xi, yi }
   const rows = ys.length ? ys : [null];
@@ -22,8 +26,8 @@ export default function Heatmap({ xLabel = '', yLabel = '', xs = [], ys = [], va
     let lo = Infinity, hi = -Infinity;
     for (const r of values) for (const v of r || []) if (v != null && Number.isFinite(v)) { if (v < lo) lo = v; if (v > hi) hi = v; }
     if (!Number.isFinite(lo)) return { lo: 0, hi: 0, mode: 'none' };
-    return { lo, hi, mode: lo >= 0 ? 'seq' : 'div', maxAbs: Math.max(Math.abs(lo), Math.abs(hi)) };
-  }, [values]);
+    return { lo, hi, mode: lo >= 0 && !diverging ? 'seq' : 'div', maxAbs: Math.max(Math.abs(lo), Math.abs(hi)) };
+  }, [values, diverging]);
   const fill = (v) => {
     if (v == null || !Number.isFinite(v)) return 'transparent';
     if (stats.mode === 'seq') return sequentialFill(stats.hi > stats.lo ? (v - stats.lo) / (stats.hi - stats.lo) : 1);
@@ -49,7 +53,7 @@ export default function Heatmap({ xLabel = '', yLabel = '', xs = [], ys = [], va
             {/* y axis */}
             <div style={{ width: LABEL_W, position: 'relative', flex: 'none' }}>
               {ys.length > 0 && rows.map((y, yi) => (yi % yEvery === 0 ? (
-                <div key={yi} style={{ position: 'absolute', right: 6, top: yi * cellH, height: cellH, lineHeight: `${cellH}px`, whiteSpace: 'nowrap' }}>{num(y, Number.isInteger(y) ? 0 : 2)}</div>
+                <div key={yi} style={{ position: 'absolute', right: 6, top: yi * cellH, height: cellH, lineHeight: `${cellH}px`, whiteSpace: 'nowrap' }}>{lab(y)}</div>
               ) : null))}
             </div>
             {/* cells */}
@@ -90,7 +94,7 @@ export default function Heatmap({ xLabel = '', yLabel = '', xs = [], ys = [], va
           {/* x axis */}
           <div style={{ marginLeft: LABEL_W, position: 'relative', height: 16 }}>
             {xs.map((x, xi) => (xi % xEvery === 0 ? (
-              <div key={xi} style={{ position: 'absolute', left: (xi + 0.5) * cellW, transform: 'translateX(-50%)', top: 2, whiteSpace: 'nowrap' }}>{num(x, Number.isInteger(x) ? 0 : 2)}</div>
+              <div key={xi} style={{ position: 'absolute', left: (xi + 0.5) * cellW, transform: 'translateX(-50%)', top: 2, whiteSpace: 'nowrap' }}>{lab(x)}</div>
             ) : null))}
           </div>
           {/* axis titles + legend */}
@@ -122,7 +126,7 @@ export default function Heatmap({ xLabel = '', yLabel = '', xs = [], ys = [], va
               boxShadow: '0 4px 12px rgba(0,0,0,0.35)',
             }}>
               <div style={{ color: 'var(--bb-text)', fontWeight: 600, fontSize: 12 }}>{hv == null || !Number.isFinite(hv) ? 'No result' : format(hv)}</div>
-              <div>{xLabel} {num(xs[hover.xi], Number.isInteger(xs[hover.xi]) ? 0 : 2)}{ys.length ? ` · ${yLabel} ${num(ys[hover.yi], Number.isInteger(ys[hover.yi]) ? 0 : 2)}` : ''}</div>
+              <div>{xLabel} {lab(xs[hover.xi])}{ys.length ? ` · ${yLabel} ${lab(ys[hover.yi])}` : ''}</div>
             </div>
           )}
         </>

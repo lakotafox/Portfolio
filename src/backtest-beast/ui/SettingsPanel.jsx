@@ -112,7 +112,17 @@ const SIZING = {
   fixedCash: { label: 'Fixed cash', hint: 'Currency amount per unit of target.', scale: 1, suffix: '', min: 0, step: 100 },
   fixedUnits: { label: 'Fixed units', hint: 'Shares / coins per unit of target.', scale: 1, suffix: 'u', min: 0, step: 1 },
   volTarget: { label: 'Volatility target', hint: 'Annual vol target; 20-bar realized vol, capped by leverage.', scale: 100, suffix: '%', min: 0, step: 1 },
+  contracts: { label: 'Contracts', hint: 'Number of futures contracts; P&L uses the contract multiplier.', scale: 1, suffix: '', min: 1, step: 1, futuresOnly: true },
 };
+
+/** Futures symbol (Yahoo continuous XX=F, a contract month like ESZ26.CME, or the futures source). */
+export const isFutures = (state) => state.source === 'futures' || /=F$/i.test(state.symbol || '') || /^[A-Z0-9]{1,3}[FGHJKMNQUVXZ]\d{2}\.[A-Z]{3}$/i.test(state.symbol || '');
+const isPerp = (state) => state.source === 'binance-perp';
+const ADJUST = [
+  { value: 'none', label: 'None (raw stitch)' },
+  { value: 'difference', label: 'Difference (back-adjust)' },
+  { value: 'ratio', label: 'Ratio (proportional)' },
+];
 
 /**
  * @param {{ state:{ source:string, symbol:string, interval:string, from:number|null, to:number|null, adjusted:boolean,
@@ -122,7 +132,11 @@ const SIZING = {
  *   paramSchema?:object, onOpenCode?:()=>void }} props
  *   paramSchema: schema for "Custom code" params (from compiling the editor code); presets carry their own.
  */
-export default function SettingsPanel({ state, onChange, sources = SOURCES, popular = POPULAR, presets = PRESETS, paramSchema, onOpenCode }) {
+export default function SettingsPanel({
+  state, onChange, sources = SOURCES, popular = POPULAR, presets = PRESETS, paramSchema, onOpenCode,
+  mode = 'single', onModeChange, universePicker = null, benchmarkSymbols = [], unadjustedNote = null,
+}) {
+  const portfolio = mode === 'portfolio';
   const ids = { source: useId(), interval: useId(), symbol: useId(), popular: useId(), from: useId(), to: useId(), preset: useId(), file: useId() };
   const [open, setOpen] = useState({ market: true, strategy: true, costs: true, sizing: true, exits: false, fill: false, rf: false });
   const toggle = (k) => () => setOpen((o) => ({ ...o, [k]: !o[k] }));
@@ -188,11 +202,38 @@ export default function SettingsPanel({ state, onChange, sources = SOURCES, popu
     onChange(patch);
   };
 
+  const futures = !portfolio && isFutures(state);
   const sz = SIZING[config.sizing.mode] || SIZING.percentEquity;
   const pctStr = (x) => (x == null ? 'off' : `${num(x * 100, 2).replace(/\.?0+$/, '')}%`);
 
   return (
     <div className="pb-6 text-[12px]">
+      {onModeChange && (
+        <div className="border-b border-bb-border px-3 py-2.5">
+          <Segmented
+            ariaLabel="Backtest mode"
+            value={portfolio ? 'portfolio' : 'single'}
+            onChange={onModeChange}
+            options={[{ value: 'single', label: 'Single asset' }, { value: 'portfolio', label: 'Portfolio' }]}
+          />
+        </div>
+      )}
+      {portfolio && (
+        <Section title="Universe" open={open.market} onToggle={toggle('market')} summary={state.universe?.name || '—'}>
+          {universePicker}
+          <div className="grid grid-cols-2 gap-2">
+            <div className="space-y-1">
+              <label htmlFor={ids.from} className="block text-[11px] text-bb-muted">From</label>
+              <input id={ids.from} type="date" className={fieldClass} value={toDateInput(state.from)} onChange={(e) => onChange({ from: fromDateInput(e.target.value, false) })} />
+            </div>
+            <div className="space-y-1">
+              <label htmlFor={ids.to} className="block text-[11px] text-bb-muted">To</label>
+              <input id={ids.to} type="date" className={fieldClass} value={toDateInput(state.to)} onChange={(e) => onChange({ to: fromDateInput(e.target.value, true) })} />
+            </div>
+          </div>
+        </Section>
+      )}
+      {!portfolio && (
       <Section title="Market" open={open.market} onToggle={toggle('market')} summary={`${state.symbol || '—'} · ${state.interval || ''}`}>
         <Field label="Source" htmlFor={ids.source}>
           <Select id={ids.source} value={state.source} onChange={changeSource} options={sourceOptions} />
@@ -270,8 +311,35 @@ export default function SettingsPanel({ state, onChange, sources = SOURCES, popu
             </div>
           </Field>
         )}
+        {futures && state.source !== 'futures' && (
+          <p className="flex items-start gap-1.5 text-[11px] leading-snug text-bb-text-2">
+            <span className="shrink-0 rounded-[3px] bg-bb-warn/15 px-1 py-px text-[9px] font-semibold uppercase tracking-[0.08em] text-bb-warn">Unadjusted</span>
+            <span>Yahoo's {state.symbol} is a raw front-month stitch: every roll is a price jump. Pick the Futures source for roll-adjusted data.</span>
+          </p>
+        )}
+        {futures && state.source === 'futures' && (
+          <>
+            <Field label="Roll adjust" inline={false} hint="How contract rolls are stitched together (daily bars only).">
+              <Select ariaLabel="Futures roll adjustment" value={state.adjust || 'difference'} onChange={(adjust) => onChange({ adjust })} options={ADJUST} />
+            </Field>
+            {unadjustedNote && (
+              <p className="flex items-start gap-1.5 text-[11px] leading-snug text-bb-text-2">
+                <span className="shrink-0 rounded-[3px] bg-bb-warn/15 px-1 py-px text-[9px] font-semibold uppercase tracking-[0.08em] text-bb-warn">Unadjusted</span>
+                <span>{unadjustedNote}</span>
+              </p>
+            )}
+          </>
+        )}
+        {isPerp(state) && (
+          <Field label="Funding payments" hint="Pay or receive the perp funding rate at each funding time while a position is open.">
+            <div className="flex justify-end">
+              <Switch checked={config.funding !== false} onChange={(funding) => setConfig({ funding })} label="Funding payments" />
+            </div>
+          </Field>
+        )}
         {src.history && state.source !== 'csv' && <p className="text-[11px] leading-snug text-bb-faint">{src.history}</p>}
       </Section>
+      )}
 
       <Section title="Strategy" open={open.strategy} onToggle={toggle('strategy')} summary={preset ? preset.name : 'Custom code'}>
         <Field label="Strategy" htmlFor={ids.preset} inline={false}>
@@ -334,15 +402,18 @@ export default function SettingsPanel({ state, onChange, sources = SOURCES, popu
         <Field label="Initial capital">
           <NumberField value={config.initialCapital} onChange={(v) => v > 0 && setConfig({ initialCapital: v })} min={1} step={1000} prefix="$" ariaLabel="Initial capital" />
         </Field>
+        {!portfolio && (
+        <>
         <Field label="Mode" inline={false}>
           <Select
             value={config.sizing.mode}
             ariaLabel="Sizing mode"
             onChange={(mode) => {
-              const value = mode === 'percentEquity' ? 1 : mode === 'fixedCash' ? 10000 : mode === 'fixedUnits' ? 1 : 0.15;
-              setSizing({ mode, value });
+              const value = mode === 'percentEquity' ? 1 : mode === 'fixedCash' ? 10000 : mode === 'fixedUnits' || mode === 'contracts' ? 1 : 0.15;
+              if (mode === 'contracts') setConfig({ sizing: { ...config.sizing, mode, value }, fractional: false });
+              else setSizing({ mode, value });
             }}
-            options={Object.entries(SIZING).map(([value, s]) => ({ value, label: s.label }))}
+            options={Object.entries(SIZING).filter(([value, s]) => !s.futuresOnly || futures || value === config.sizing.mode).map(([value, s]) => ({ value, label: s.label }))}
           />
         </Field>
         <Field label={sz.label} hint={sz.hint}>
@@ -357,6 +428,8 @@ export default function SettingsPanel({ state, onChange, sources = SOURCES, popu
             ariaLabel="Sizing value"
           />
         </Field>
+        </>
+        )}
         <Field label="Max leverage" hint="Gross exposure / equity.">
           <NumberField value={config.leverage} onChange={(v) => v > 0 && setConfig({ leverage: v })} min={0.1} max={100} step={0.5} suffix="x" ariaLabel="Max leverage" />
         </Field>
@@ -372,6 +445,24 @@ export default function SettingsPanel({ state, onChange, sources = SOURCES, popu
         </Field>
       </Section>
 
+      {portfolio && (
+        <Section title="Portfolio" open={open.pf ?? true} onToggle={toggle('pf')} summary={config.benchmarkSymbol ? `vs ${config.benchmarkSymbol}` : 'vs equal weight'}>
+          <Field label="Benchmark" inline={false} hint="Equal-weight buy & hold of the alive members, rebalanced monthly, or one symbol.">
+            <Select
+              ariaLabel="Benchmark"
+              value={config.benchmarkSymbol || ''}
+              onChange={(v) => setConfig({ benchmarkSymbol: v || null })}
+              options={[{ value: '', label: 'Equal weight (members)' }, ...benchmarkSymbols.map((sym) => ({ value: sym, label: sym }))]}
+            />
+          </Field>
+          <Field label="Delisting return" hint="Applied to the last close of a held symbol whose bars end.">
+            <NumberField value={config.delistReturn ?? 0} onChange={(v) => setConfig({ delistReturn: v ?? 0 })} scale={100} suffix="%" min={-1} max={1} step={0.05} ariaLabel="Delisting return percent" />
+          </Field>
+          <p className="text-[11px] leading-snug text-bb-faint">Stops are not used in portfolios: exits come from the weights.</p>
+        </Section>
+      )}
+
+      {!portfolio && (
       <Section
         title="Exits"
         open={open.exits}
@@ -389,6 +480,7 @@ export default function SettingsPanel({ state, onChange, sources = SOURCES, popu
           <NumberField value={config.stops.trailingPct} onChange={(v) => setStops({ trailingPct: v })} nullable placeholder="off" scale={100} suffix="%" min={0.0001} max={1} step={0.005} ariaLabel="Trailing stop percent" />
         </Field>
       </Section>
+      )}
 
       <Section title="Fill" open={open.fill} onToggle={toggle('fill')} summary={config.fillAt === 'nextClose' ? 'next close' : 'next open'}>
         <Segmented
