@@ -129,5 +129,11 @@ Grinding through the 10-course IBM AI Developer cert on Coursera. Goal is to fin
   `cboe-vx` read cache\minute / forex-m1 / vx, built by bb-engine/bulk/convert-*.ps1 (DuckDB). GOTCHAS: a process started from an
   ssh session dies with it on Windows, so long converters run via `Invoke-CimMethod Win32_Process Create`; the minute store has
   ~400k files, so never walk it periodically (cacheBytes reads store manifests); the minute parquet is UNADJUSTED (splits applied
-  only when Yahoo / the S&P set confirms them); the Cboe VX downloads lack the holiday-shifted Tuesday monthlies (2014-03,
-  2019-03, 2022-03, 2024-06, 2025-03, 2026-05).
+  only when Yahoo / the S&P set / DoltHub's split table confirms them); the Cboe VX holiday-shifted Tuesday monthlies are
+  not in Cboe's list but download from the same URL (fetched 2026-12-09).
+- BB fixes 2026-12-09 GOTCHAS: Deno.systemMemoryInfo() on Windows returns `available: 0` (use `free`; config.js memoryGB).
+  A 1-minute bar cannot give the official close: the 16:00 bar holds the closing auction but its close is the last trade
+  of that minute (LEH 2008-09-12 3.71 vs official 3.65). E: on BB is slow under random reads (DuckDB parquet scans ~30-70
+  MB/s, BB's ssh nearly unresponsive meanwhile); DuckDB PARTITION_BY COPY with preserve_insertion_order=false wrote
+  ~700 files/min vs ~3,000 with true. Refresh every active VX_<expiry>.csv together: one file a day newer than the rest
+  fails vx.sql's front-month check. DoltHub post-no-preference/stocks read API (no account) caps 1,000 rows per query.

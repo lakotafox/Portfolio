@@ -3,10 +3,11 @@
 import { describe, expect, test } from 'bun:test';
 import { makeMinuteStore, makeVxStore, sessionBars, weekdays, nyMinute, dayNo } from './minute-fixture.js';
 import { nyOffsetMin, resampleMinutes, parseMinuteCsv, openMinuteStore, joinChunks } from './minute-store.js';
-import { loadMinute, searchMinute } from './minute.js';
+import { loadMinute, searchMinute, sessionNote } from './minute.js';
 import { loadForexM1, searchForexM1, forexKey } from './forex-m1.js';
 import { loadCboeVx, searchCboeVx, openVx, resolveVx } from './cboe-vx.js';
 import { loadBars, searchSymbols, SOURCES } from './index.js';
+import { periodsPerYear } from '../engine/metrics.js';
 import { yahooFetch, makeStore } from './bulk-fixture.js';
 
 const DAY = 86400000;
@@ -54,6 +55,37 @@ describe('resampling', () => {
       expect(resampleMinutes(cols, { size: 1, tz: 'ny', session: null }).n).toBe(960);
     }
   });
+  test('regular session 09:30-16:00: the 16:00 closing-auction bar is folded into the last bar (DST-aware)', () => {
+    for (const [d, lastUtc] of [['2024-01-02', '2024-01-02 20:59'], ['2024-07-02', '2024-07-02 19:59']]) {
+      const cols = day(d);
+      const i16 = cols.m.indexOf(nyMinute(d, 16, 0));
+      expect(i16).toBeGreaterThan(0);
+      cols.c[i16] = 555; cols.h[i16] = 556; cols.v[i16] = 7777; // the auction print
+      const opt = { anchor: 570, tz: 'ny', session: [570, 961], fold: 960 };
+      const m1 = resampleMinutes(cols, { ...opt, size: 1 });
+      expect(m1.n).toBe(390);
+      expect(iso(m1.t[389])).toBe(lastUtc); // the 15:59 bar (20:59 UTC in winter, 19:59 in summer) ...
+      expect([m1.o[389], m1.c[389], m1.h[389], m1.v[389]]).toEqual([cols.o[i16 - 1], 555, 556, 100 + 7777]); // ... closes at 16:00
+      for (const [size, n] of [[5, 78], [15, 26], [30, 13], [60, 7]]) {
+        const r = resampleMinutes(cols, { ...opt, size });
+        expect(r.n).toBe(n);
+        expect(r.c[n - 1]).toBe(555);
+        expect(r.h[n - 1]).toBe(556);
+      }
+      // extended session: the 16:00 bar stays its own bar
+      const ext = resampleMinutes(cols, { size: 1, anchor: 570, tz: 'ny', session: [240, 1200] });
+      expect(ext.n).toBe(960);
+      expect(ext.c[ext.t.indexOf(nyMinute(d, 16, 0) * 60000)]).toBe(555);
+    }
+    // no 15:59 trade: the 16:00 bar alone becomes the day's last bar, stamped 15:59
+    const cols = day('2024-01-02');
+    const i59 = cols.m.indexOf(nyMinute('2024-01-02', 15, 59));
+    for (const key of Object.keys(cols)) cols[key].splice(i59, 1);
+    const r = resampleMinutes(cols, { size: 1, anchor: 570, tz: 'ny', session: [570, 961], fold: 960 });
+    expect(r.n).toBe(390);
+    expect(iso(r.t[389])).toBe('2024-01-02 20:59');
+  });
+
   test('a bucket split across two files is joined into one bar', () => {
     const a = { t: Float64Array.of(1, 2), o: Float64Array.of(1, 2), h: Float64Array.of(1, 5), l: Float64Array.of(1, 2), c: Float64Array.of(1, 3), v: Float64Array.of(1, 1), b: Float64Array.of(10, 11), n: 2 };
     const b = { t: Float64Array.of(2, 3), o: Float64Array.of(4, 6), h: Float64Array.of(9, 6), l: Float64Array.of(0.5, 6), c: Float64Array.of(7, 6), v: Float64Array.of(2, 1), b: Float64Array.of(11, 12), n: 2 };
@@ -132,6 +164,20 @@ describe("source 'minute' (US stocks 1-minute)", () => {
     expect(none.c[0]).toBe(150);
   });
 
+  test('DoltHub\'s split table confirms a dead ticker\'s split in the minute store', async () => {
+    const dates = weekdays('2019-04-22', '2019-05-03');
+    const split = nyMinute('2019-04-29', 0, 0);
+    const minute = makeMinuteStore({ series: [{ s: 'GONE.A', rows: sessionBars(dates, [9, 30], [16, 0], (i, m) => (m < split ? 2 : 16)) }, { s: 'ZZZ', rows: sessionBars(['2026-01-30'], [9, 30], [10, 0], () => 1) }], splits: [{ k: 'GONE.A', d: dayNo('2019-04-29'), f: 0.125, r: 0.125 }] });
+    const bulk = makeStore({ series: [] });
+    bulk.files.set('splits-dolthub.json', JSON.stringify([{ s: 'GONE.A', d: '2019-04-29', f: 0.125, to: 1, for: 8 }]));
+    const b = await loadMinute({ symbol: 'GONE.A', interval: '1d' }, undefined, { minute, bulk, fetch: yahooFetch({}), now: () => NOW });
+    expect(Array.from(b.c)).toEqual(dates.map(() => 16));
+    expect(b.splitsApplied).toEqual([{ date: '2019-04-29', factor: 8, by: 'the DoltHub split table' }]);
+    const none = await loadMinute({ symbol: 'GONE.A', interval: '1d' }, undefined, { minute, bulk: makeStore({ series: [] }), fetch: yahooFetch({}), now: () => NOW });
+    expect(none.c[0]).toBe(2);
+    expect(none.warnings.join(' ')).toMatch(/NOT applied \(no source confirms them\)/);
+  });
+
   test('1d comes from the daily file: regular session, stamped 09:30 New York; matches resampled minutes', async () => {
     const minute = stockFixture();
     const d = await loadMinute({ symbol: 'ACME', interval: '1d', adjusted: false }, undefined, { minute, fetch: yahooAcme(), now: () => NOW });
@@ -139,11 +185,29 @@ describe("source 'minute' (US stocks 1-minute)", () => {
     expect(iso(d.t[0])).toBe('2023-12-27 14:30');
     const m = await loadMinute({ symbol: 'ACME', interval: '1m', adjusted: false, from: Date.UTC(2023, 11, 27), to: Date.UTC(2023, 11, 27, 23) }, undefined, { minute, fetch: yahooAcme(), now: () => NOW });
     expect(m.t.length).toBe(390);
-    expect([d.o[0], d.c[0], d.v[0]]).toEqual([m.o[0], m.c[389], 390 * 100]);
+    // the 16:00 closing-auction bar is part of the regular session: daily close = the 16:00 bar's close = the last 1m close
+    const raw = minute.files.get('y=2023/k=ACME/p0.csv.gz').split('\n').map((l) => l.split(','));
+    const auction = raw.find((r) => +r[0] === nyMinute('2023-12-27', 16, 0));
+    expect([d.o[0], d.c[0], d.v[0]]).toEqual([m.o[0], m.c[389], 391 * 100]);
+    expect(d.c[0]).toBe(+auction[4]);
+    expect(m.v.reduce((a, x) => a + x, 0)).toBe(391 * 100);
     expect(d.h[0]).toBe(Math.max(...m.h));
+    expect(d.warnings.join(' ')).toMatch(/09:30 to 16:00 New York, the 16:00 closing-auction bar included/);
+    // annualization follows the session the bars carry: regular 390 one-minute bars a day, extended = measured
+    expect([m.assetClass, m.session, periodsPerYear(m), periodsPerYear(d)]).toEqual(['equity', 'regular', 252 * 390, 252]);
+    const x = await loadMinute({ symbol: 'ACME', interval: '1m', adjusted: false, session: 'extended' }, undefined, { minute, fetch: yahooAcme(), now: () => NOW });
+    expect([x.session, periodsPerYear(x)]).toEqual(['extended', 252 * 960]);
     const ext = await loadMinute({ symbol: 'ACME', interval: '1d', adjusted: false, session: 'extended' }, undefined, { minute, fetch: yahooAcme(), now: () => NOW });
     expect(iso(ext.t[0])).toBe('2023-12-27 09:00');
     expect(ext.v[0]).toBe(960 * 100);
+  });
+
+  test('daily files of a store built before the 16:00 bar was included say so', async () => {
+    const minute = makeMinuteStore({ series: [{ s: 'ACME', rows: sessionBars(['2024-01-02'], [9, 30], [16, 30], () => 10) }], oldDaily: true });
+    const d = await loadMinute({ symbol: 'ACME', interval: '1d' }, undefined, { minute, fetch: yahooFetch({}), now: () => NOW });
+    expect(d.v[0]).toBe(390 * 100);
+    expect(d.warnings.join(' ')).toMatch(/09:30 to 15:59 New York; this store's daily files predate the 16:00 bar/);
+    expect(sessionNote(5, {})).toMatch(/09:30 to 16:00 New York/);
   });
 
   test('the 1,000,000-bar cap keeps the newest bars and says how to pick a window', async () => {
@@ -203,6 +267,8 @@ describe("source 'forex-m1' (HistData)", () => {
     expect(d.o[1]).toBe(rows.o[sunday]);
     expect(d.c[1]).toBe(parseMinuteCsv(forexM1.files.get('y=2024/k=EURUSD/p0.csv.gz')).c[1439 - 120]);
     expect(d.assetClass).toBe('fx');
+    expect(periodsPerYear(d)).toBe(260); // fx calendar: 260 weekdays
+    expect(periodsPerYear(await loadBars({ source: 'forex-m1', symbol: 'EURUSD', interval: '1h' }, undefined, { forexM1 }))).toBe(260 * 24);
     expect(d.warnings.join(' ')).toMatch(/EST without daylight saving \(UTC-5\) to UTC/);
     const h4 = await loadForexM1({ symbol: 'eurusd=x', interval: '4h', from: Date.UTC(2024, 0, 1), to: Date.UTC(2024, 0, 1, 23, 59) }, undefined, { forexM1 });
     expect(Array.from(h4.t, iso)).toEqual(['2024-01-01 02:00', '2024-01-01 06:00', '2024-01-01 10:00', '2024-01-01 14:00', '2024-01-01 18:00', '2024-01-01 22:00']);

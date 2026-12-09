@@ -52,7 +52,7 @@ export async function loadForexM1(q, onProgress = () => {}, deps = {}) {
   const meta = {
     symbol: entry.s, name: HISTDATA_NAMES[entry.s] ?? `${entry.s.slice(0, 3)}/${quote}`, source: 'forex-m1', interval, adjusted: false,
     // every HistData instrument trades on the FX clock (24 hours, Sunday evening to Friday evening), so annualization
-    // uses the 24-hour day of 'fx' even for the metal and CFD series; `kind` says what it is
+    // uses the 'fx' calendar (engine/metrics.js: 260 weekdays of 24 h) even for the metal and CFD series; `kind` says what it is
     assetClass: 'fx', kind, currency: quote, tz: 'UTC',
     window: { from: isoDate(res.t[0]), to: isoDate(res.t[res.n - 1]), capped: !!res.capped },
   };

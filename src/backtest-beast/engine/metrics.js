@@ -43,20 +43,54 @@ export function barDurationMs(bars) {
   return barMinutes(bars) * 60000;
 }
 
+/** Trading days per year by asset class: crypto every day, fx (and the fx-clock CFDs: metals, index and commodity CFDs
+ * of the forex source) 24 h on weekdays, everything else (stocks, ETFs, futures, csv) the 252 exchange days. */
+export function tradingDaysPerYear(assetClass) {
+  if (assetClass === 'crypto') return 365;
+  if (assetClass === 'fx') return 260;
+  return 252;
+}
+
 /**
- * Bars per year. Crypto and fx trade every day (365), everything else on 252 trading days with a 6.5 h session.
- * Intraday equity bars per day are rounded (1h -> 6.5 -> 7, matching the 7 hourly bars a session produces).
- * @param {{interval?:string, assetClass?:string, t:Float64Array}} bars
+ * Median number of bars per trading day, days split at local midnight of `offsetMin` (New York for US stocks, where
+ * the 04:00-20:00 extended session fits in one day). Days with a single bar are ignored. NaN with fewer than 3 days.
+ */
+export function medianBarsPerDay(t, offsetMin = 0) {
+  const counts = [];
+  let day = NaN, n = 0;
+  for (let i = 0; i < t.length; i++) {
+    const d = Math.floor((t[i] + offsetMin * 60000) / DAY_MS);
+    if (d !== day) { if (n > 1) counts.push(n); day = d; n = 0; }
+    n++;
+  }
+  if (n > 1) counts.push(n);
+  if (counts.length < 3) return NaN;
+  counts.sort((a, b) => a - b);
+  const h = counts.length >> 1;
+  return counts.length % 2 ? counts[h] : (counts[h - 1] + counts[h]) / 2;
+}
+
+/**
+ * Bars per year, from the data's calendar (tradingDaysPerYear: crypto 365, fx 260, else 252) and, for intraday bars,
+ * its session: crypto and fx trade 24 h; other intraday bars hold the 6.5 h exchange session (390 one-minute bars,
+ * 1h -> 6.5 -> 7 bars a day) unless the data says `session: 'extended'` (US stocks with pre-market and after-hours):
+ * then the median number of bars per trading day actually present is used.
+ * @param {{interval?:string, assetClass?:string, session?:string, tz?:string, t:Float64Array}} bars
  */
 export function periodsPerYear(bars) {
   const allDay = bars.assetClass === 'crypto' || bars.assetClass === 'fx';
-  const days = allDay ? 365 : 252;
+  const days = tradingDaysPerYear(bars.assetClass);
   const minutes = barMinutes(bars);
   if (minutes >= 43000) return 12;                      // monthly
-  if (minutes >= 10080) return allDay ? 365 / 7 : 52;   // weekly (also covers odd multi-day spacing)
+  if (minutes >= 10080) return bars.assetClass === 'crypto' ? 365 / 7 : 52; // weekly (also covers odd multi-day spacing)
   if (minutes >= 1440) return days / (minutes / 1440);  // daily or multi-day
-  const perDay = allDay ? 1440 / minutes : Math.max(1, Math.round(390 / minutes));
-  return days * perDay;
+  if (allDay) return days * (1440 / minutes);
+  const regular = Math.max(1, Math.round(390 / minutes));
+  if (bars.session === 'extended' && bars.t && bars.t.length) {
+    const perDay = medianBarsPerDay(bars.t, bars.tz === 'America/New_York' || !bars.tz ? -300 : 0);
+    if (perDay > 0) return days * perDay;
+  }
+  return days * regular;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

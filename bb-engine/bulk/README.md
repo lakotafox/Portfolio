@@ -19,6 +19,7 @@ point-in-time panels in `data/panel.js`. Spec: CONTRACT.md section 17.
 
 ```
 powershell -ExecutionPolicy Bypass -File E:\backtest-beast\app\bb-engine\bulk\convert.ps1     # ~4 min on BB
+powershell -ExecutionPolicy Bypass -File E:\backtest-beast\app\bb-engine\bulk\fetch-splits-dolthub.ps1   # seconds, needs internet
 ```
 
 Needs `E:\backtest-beast\bin\duckdb.exe`: DuckDB CLI v2.0.1, `duckdb-cli-windows-amd64.zip` from the official GitHub
@@ -36,6 +37,7 @@ index counts match, no duplicate names, key series present), swaps it in as `cac
 | `eq\k=<k>\p0.csv` | `d,o,h,l,c,v[,a]`: d = days since 1970-01-01, empty o/h/l = close-only bar, `a` = total-return close (S&P set only) |
 | `splits.json` | `[{ s, d, f, r, conf }]` split-like jumps in the unadjusted set (candidates only) |
 | `sp500-splits.json` | `[{ s, d, f }]` the S&P set's own split events (f = 2 for 2:1); its CRSP-era closes of dead names are NOT split-adjusted, so the minute store confirms their splits against this list |
+| `splits-dolthub.json` | `[{ s, d, f, to, for }]` DoltHub `post-no-preference/stocks` table `split` (the project the 2011-2026 set comes from): every US ticker incl. dead ones, ex-dates 2014-03 on, f = to / for (2 = 2:1, 0.125 = 1:8). Fetched by `fetch-splits-dolthub.ps1` (public SQL read API, no account, 1,000 rows per query); `convert.ps1` carries it over a rebuild. Confirms splits for `bulk.js` and `minute.js` |
 | `membership.json` | `[{ s, start, end }]` S&P 500 intervals |
 | `futures.json` | `[{ i, description, pointsize, currency, assetClass, region, first, last, n }]` |
 | `fut\k=fut_<i>\p0.csv` | `d,adj,price,contract,fwd,fwdc`: last row of each day (Carver's newest years are intraday) |
@@ -56,8 +58,9 @@ checked by eye.
 4. **Splits in the unadjusted set** are never guessed. `convert.sql` lists jumps where previous close / open is within
    5% of a common split ratio (2, 3, 4, 5 ... 100, 3:2, 5:4, 4:3 and the reverse splits) and previous close / close is
    within 15% of it. The loader applies one only when a source confirms it: Yahoo (live tickers: the ratio
-   bulk close / Yahoo close must step by the factor across that date, within 3%) or the S&P set's `stock_splits`.
-   Unconfirmed jumps stay in the prices and are listed in the warnings.
+   bulk close / Yahoo close must step by the factor across that date, within 3%), the S&P set's `stock_splits`, or
+   DoltHub's split table (`splits-dolthub.json`: an event of the same ticker within 3 days, factor within 5%; covers
+   dead tickers, ex-dates 2014 on). Unconfirmed jumps stay in the prices and are listed in the warnings.
 5. **Yahoo after the bulk end** for live tickers (only when the requested range goes past it): the join is checked on
    up to 20 common days (price ratio stable within 1.5%, else it is another listing and nothing is joined), then the
    whole bulk history is scaled by that ratio so the series lines up with Yahoo's prices today.
@@ -82,10 +85,11 @@ swaps it in and resets the ACLs (`icacls /reset /T`) so the engine account reads
 |---|---|---|---|
 | `cache\minute` | `minute\ohlcv_YYYY-MM.parquet`: 403 files, 78.4 GB, US stocks 1-minute 1992-01 to 2026-01, `timestamp` UTC, `open..volume`, `ticker`, incl. delisted; UNADJUSTED; each file = one New York month 04:00-20:00 | `convert-minute.ps1` (detached, ~1 h, restartable per year) | ~55 GB |
 | `cache\forex-m1` | `forex-m1\<PAIR>\<PAIR>_<YYYY or YYYYMM>.zip`: HistData.com ASCII M1, 66 instruments, 2000-2026-11 | `convert-forex.ps1` (~15 min; extracts to `E:\bbtmp\forex-build\csv` first) | ~3 GB |
-| `cache\vx` | `cboe-vx\VX_<expiry>.csv`: 608 Cboe CFE files, one per expiry (monthlies and weeklies) | `convert-vx.ps1` (seconds) | ~3 MB |
+| `cache\vx` | `cboe-vx\VX_<expiry>.csv`: 616 Cboe CFE files, one per expiry (monthlies and weeklies) | `convert-vx.ps1` (seconds) | ~3 MB |
 
 ```
 powershell -ExecutionPolicy Bypass -File E:\backtest-beast\app\bb-engine\bulk\convert-minute.ps1   # [-Years 2024,2025] [-Restart] [-NoSwap]
+powershell -ExecutionPolicy Bypass -File E:\backtest-beast\app\bb-engine\bulk\rebuild-minute-daily.ps1   # daily files only (16:00 bar), detached
 powershell -ExecutionPolicy Bypass -File E:\backtest-beast\app\bb-engine\bulk\convert-forex.ps1
 powershell -ExecutionPolicy Bypass -File E:\backtest-beast\app\bb-engine\bulk\convert-vx.ps1
 deno run --allow-read=E:\backtest-beast,E:\bbtmp --allow-write=E:\bbtmp\verify-cache --allow-net E:\backtest-beast\app\bb-engine\bulk\verify-minute.js
@@ -101,7 +105,7 @@ skipped on a re-run (`done-YYYY` markers next to the build database `build.duckd
 | `manifest.json` | counts, first/last bar, rows, duplicate minutes, build seconds, bytes |
 | `index.json` | `[{ k, s, first_m, last_m, n, files: [[y, n, first_m, last_m], ...] }]` one row per symbol: its year files |
 | `y=<YYYY>\k=<key>\p0.csv.gz` | `m,o,h,l,c,v`: m = minutes since 1970-01-01 UTC = the bar's OPEN time; one gzip CSV per symbol and year |
-| `daily\k=<key>\p0.csv.gz` (stocks) | `d,o,h,l,c,v,n,eo,eh,el,ec,ev,en`: d = New York date (days since 1970); `o..n` regular session (bars opening 09:30-15:59, n of 390), `eo..en` every bar of the date (04:00-20:00) |
+| `daily\k=<key>\p0.csv.gz` (stocks) | `d,o,h,l,c,v,n,eo,eh,el,ec,ev,en`: d = New York date (days since 1970); `o..n` regular session (bars opening 09:30-16:00 incl. the 16:00 closing-auction bar, n of 391; manifest `dailyRegular: '09:30-16:00'`), `eo..en` every bar of the date (04:00-20:00) |
 | `splits.json` (stocks) | `[{ k, d, f, r }]` split-like overnight jumps (previous close / open within 5% of a split ratio, previous close / close within 15%) |
 
 - Stock year = the New York year of the input file (a New York date never spans two files); forex year = UTC year (a
@@ -126,15 +130,23 @@ skipped on a re-run (`done-YYYY` markers next to the build database `build.duckd
    17:00 New York (4h: 17:00, 21:00, 01:00 ...; 1d = 17:00 to 17:00, stamped at its open). New York time by the US
    rules (2007+: second Sunday of March to first Sunday of November; 1987-2006: first Sunday of April to last Sunday of
    October), checked against Intl in the tests.
-3. **Session** (stocks): `regular` (default) keeps bars opening 09:30-15:59 New York; the 16:00 closing auction print
-   is not in those bars, so the last bar's close can differ from the official close by a few cents. `extended` keeps
-   04:00-20:00.
+3. **Session** (stocks): `regular` (default) keeps bars opening 09:30-16:00 New York (New York time, DST-aware) and
+   folds the 16:00 bar, which holds the closing auction, into the session's last bar at every interval (1m: the 15:59
+   bar; 390 bars a day). Its close is the last trade of 16:00:00-16:00:59: within cents of the official close, not
+   always equal (a 1-minute OHLC bar cannot single out the auction print; LEH 2008-09-12 3.71 vs 3.65, AAPL
+   2024-01-02 185.60 vs 185.64; the old 15:59 closes were 3.78 and 185.525). Against the official closes of the
+   2011-2026 set (23.3 M ticker-days) the daily close is within half a cent on 73.0% of days (15:59 close: 39.7%),
+   median error 0 bp (3.6 bp). `extended` keeps 04:00-20:00 as is.
+   Stores built before 2026-12-09 get the 16:00 bar into their daily files with `rebuild-minute-daily.ps1`
+   (`minute-daily.sql`: old daily files + the 16:00 bars of the parquet inputs, no year files rewritten; refuses to run
+   twice); new builds have it from `minute-year.sql`.
 4. **Splits** (stocks): the store is unadjusted. A candidate from `splits.json` is applied (prices before it divided,
    volume multiplied) only when a split-adjusted daily reference steps by the same factor across that date (median of
    up to 5 days each side, within 3%): Yahoo for live tickers, the bulk store's S&P 500 set closes; or when the S&P set's
    split list (`cache\bulk\sp500-splits.json`) has a split within 3 days with a factor within 5% (dead members, whose
-   CRSP-era closes are unadjusted: LEH via its alias LEHMQ-201203 gets 2000-10-23 and 2006-05-01). Unconfirmed jumps
-   stay and are listed. Dividends are never applied.
+   CRSP-era closes are unadjusted: LEH via its alias LEHMQ-201203 gets 2000-10-23 and 2006-05-01), or when DoltHub's
+   split table (`cache\bulk\splits-dolthub.json`) has one for the ticker by the same rule. Unconfirmed jumps stay and
+   are listed. Dividends are never applied.
 5. **Dead and reused tickers**: a ticker whose last bar is more than 10 days before the store's end is `delisted`; a
    hole of more than a year between its year files is reported (possibly two companies under one ticker).
 
@@ -153,6 +165,9 @@ skipped on a re-run (`done-YYYY` markers next to the build database `build.duckd
   the day before its final settlement date and rolled at that close (`rollDays` N rolls N trading days before expiry).
   Roll gap = new - old settle on the last day of the old contract. `adjust: 'ratio'` (default) scales older prices by
   new/old, `'difference'` shifts them by the gaps (VX contango pushes old prices below zero), `'none'` is the raw stitch.
-- The downloads lack the holiday-shifted (Tuesday) monthlies: 2014-03, 2019-03, 2022-03, 2024-06, 2025-03, 2026-05
-  (and 2027-05, not listed yet). In those months the continuous series holds the next monthly; warnings say so.
-  Download `VX_<date>.csv` for those expiries and re-run `convert-vx.ps1` to fill them.
+- The holiday-shifted (Tuesday) monthlies are not in Cboe's expiry list but exist at the same URL
+  (`https://cdn.cboe.com/data/us/futures/market_statistics/historical_data/VX/VX_<date>.csv`): 2014-03-18, 2019-03-19,
+  2022-03-15, 2024-06-18, 2025-03-18, 2026-05-19, 2027-05-18 were downloaded on 2026-12-09 (a probe of every Monday,
+  Tuesday and Thursday next to each monthly expiry 2013-2027 found only these, plus the weekly 2017-03-14).
+  `missingMonthly` lists any month still without its standard monthly; the continuous series then holds the next one
+  and warnings say so.

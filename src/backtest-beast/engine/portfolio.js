@@ -37,15 +37,16 @@ export function isPanel(x) {
 
 /**
  * A Bars-like object for metrics (t, interval, assetClass). The interval comes from panel.interval or the first
- * meta entry (else metrics fall back to the median bar spacing); the calendar is 24/7 when every member is crypto/fx
- * or when the timeline has weekend bars, else 252 trading days.
+ * meta entry (else metrics fall back to the median bar spacing); the calendar is fx (260 weekdays, 24 h) when every
+ * member is fx, 24/7 when every member is crypto/fx or when the timeline has weekend bars, else 252 trading days.
  */
 export function panelBarsInfo(panel) {
   const meta = Array.isArray(panel.meta) ? panel.meta : [];
   const interval = panel.interval || (meta[0] && meta[0].interval) || '';
   let assetClass = panel.assetClass;
   if (!assetClass) {
-    if (meta.length && meta.every((m) => m && (m.assetClass === 'crypto' || m.assetClass === 'fx'))) assetClass = 'crypto';
+    if (meta.length && meta.every((m) => m && m.assetClass === 'fx')) assetClass = 'fx'; // 24 h on weekdays (260 days)
+    else if (meta.length && meta.every((m) => m && (m.assetClass === 'crypto' || m.assetClass === 'fx'))) assetClass = 'crypto';
     else {
       const t = panel.t, n = t.length;
       let wk = 0;

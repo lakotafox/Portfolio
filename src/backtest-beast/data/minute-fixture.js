@@ -26,12 +26,15 @@ export function sessionBars(dates, [h0, m0], [h1, m1], price) {
 
 const minuteCsv = (rows) => ['m,o,h,l,c,v', ...rows.map((r) => [r.m, r.o, r.h, r.l, r.c, r.v].join(','))].join('\n') + '\n';
 
-/** Daily rows exactly as minute-year.sql computes them (New York date; regular session 09:30 to 15:59). */
-export function dailyOf(rows) {
+/**
+ * Daily rows exactly as minute-year.sql computes them (New York date; regular session = bars opening 09:30 to 16:00,
+ * the 16:00 closing-auction bar included; rthEnd 960 = a store built before 2026-12-09, 09:30 to 15:59).
+ */
+export function dailyOf(rows, rthEnd = 961) {
   const by = new Map();
   for (const r of [...rows].sort((a, b) => a.m - b.m)) {
     const L = r.m + nyOffsetMin(r.m * 60000);
-    const d = Math.floor(L / 1440), mod = L - d * 1440, rth = mod >= 570 && mod < 960;
+    const d = Math.floor(L / 1440), mod = L - d * 1440, rth = mod >= 570 && mod < rthEnd;
     if (!by.has(d)) by.set(d, { d, o: null, h: -Infinity, l: Infinity, c: null, v: 0, n: 0, eo: r.o, eh: -Infinity, el: Infinity, ec: null, ev: 0, en: 0 });
     const x = by.get(d);
     x.eh = Math.max(x.eh, r.h); x.el = Math.min(x.el, r.l); x.ec = r.c; x.ev += r.v; x.en++;
@@ -43,9 +46,10 @@ export function dailyOf(rows) {
 
 /**
  * series: [{ s, k?, rows:[{m,o,h,l,c,v}] }]; files are split by New York year (stocks) or UTC year (yearOf: 'utc').
- * splits: [{ k, d (day number), f, r }]. Returns { readText, files, reads }.
+ * splits: [{ k, d (day number), f, r }]. oldDaily: daily files of a store built before 2026-12-09 (regular session
+ * 09:30-15:59, no manifest.dailyRegular). Returns { readText, files, reads }.
  */
-export function makeMinuteStore({ series = [], splits = [], manifest = {}, yearOf = 'ny', daily = true } = {}) {
+export function makeMinuteStore({ series = [], splits = [], manifest = {}, yearOf = 'ny', daily = true, oldDaily = false } = {}) {
   const files = new Map(), reads = [], index = [];
   for (const x of series) {
     const k = x.k ?? x.s;
@@ -60,10 +64,10 @@ export function makeMinuteStore({ series = [], splits = [], manifest = {}, yearO
       const ms = rows.map((r) => r.m);
       return [y, rows.length, Math.min(...ms), Math.max(...ms)];
     });
-    if (daily) files.set(`daily/k=${k}/p0.csv.gz`, dailyOf(x.rows));
+    if (daily) files.set(`daily/k=${k}/p0.csv.gz`, dailyOf(x.rows, oldDaily ? 960 : 961));
     index.push({ k, s: x.s, first_m: Math.min(...list.map((f) => f[2])), last_m: Math.max(...list.map((f) => f[3])), n: x.rows.length, files: list });
   }
-  files.set('manifest.json', JSON.stringify({ version: 1, ...manifest }));
+  files.set('manifest.json', JSON.stringify({ version: 1, ...(daily && yearOf === 'ny' && !oldDaily ? { dailyRegular: '09:30-16:00' } : {}), ...manifest }));
   files.set('index.json', JSON.stringify(index));
   files.set('splits.json', JSON.stringify(splits));
   return { files, reads, async readText(rel) { reads.push(rel); if (!files.has(rel)) throw new Error(`ENOENT ${rel}`); return files.get(rel); } };

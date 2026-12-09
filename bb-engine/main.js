@@ -22,7 +22,7 @@ import { createPool, defaultPoolSize, denoWorkerFactory } from './pool.js';
 import { createDataService } from './data-service.js';
 import { startTunnel } from './tunnel.js';
 import { encodeWire, decodeWire } from './codec.js';
-import { loadSettings, parseArgs, VERSION } from './config.js';
+import { loadSettings, parseArgs, memoryGB, VERSION } from './config.js';
 import { createSender } from './sender.js';
 import { createPanelStore, panelKey, panelSummary } from './panels.js';
 import { shapeResult, createTradeStore } from './results.js';
@@ -32,12 +32,8 @@ export const COMPUTE_TYPES = new Set(['run', 'optimize', 'walkForward', 'monteCa
 const PROGRESS_MS = 100;
 const MAX_FRAME = 512 * 1024 * 1024;
 
-const GB = 1024 ** 3;
 function memory() {
-  try {
-    const m = Deno.systemMemoryInfo();
-    return { ramGB: +(m.total / GB).toFixed(1), freeRamGB: +((m.available ?? m.free) / GB).toFixed(1) };
-  } catch { return { ramGB: null, freeRamGB: null }; }
+  try { return memoryGB(Deno.systemMemoryInfo()); } catch { return { ramGB: null, freeRamGB: null }; }
 }
 
 /**

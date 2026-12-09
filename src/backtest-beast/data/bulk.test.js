@@ -176,6 +176,26 @@ describe('source bulk', () => {
     expect(b.delisted).toBe(true);
   });
 
+  test('DoltHub\'s split table confirms a dead ticker\'s jump (within 3 days, factor within 5%); other events do not', async () => {
+    const bulk = fixture();
+    bulk.files.set('splits-dolthub.json', JSON.stringify([
+      { s: 'DEADCO', d: '2014-02-04', f: 3, to: 3, for: 1 }, // one day off: still the same event
+      { s: 'DEADCO', d: '2013-06-03', f: 2, to: 2, for: 1 }, // no jump in the data there: ignored
+      { s: 'OTHER', d: '2014-02-03', f: 3, to: 3, for: 1 },
+    ]));
+    const b = await loadBulk({ symbol: 'DEADCO', interval: '1d' }, undefined, { bulk, fetch: yahooFetch({}), now: () => NOW });
+    expect(b.c[idxOf(b, '2014-01-31')]).toBe(10);
+    expect(b.c[idxOf(b, '2014-02-03')]).toBe(10);
+    expect(b.bulk.splitsApplied).toEqual([{ date: '2014-02-03', factor: 1 / 3, by: 'dolthub' }]);
+    expect(b.warnings.join(' ')).toMatch(/1 split\(s\) applied .*confirmed by dolthub/);
+    // a factor that does not match the jump (2 vs 3) confirms nothing
+    const wrong = fixture();
+    wrong.files.set('splits-dolthub.json', JSON.stringify([{ s: 'DEADCO', d: '2014-02-03', f: 2, to: 2, for: 1 }]));
+    const w = await loadBulk({ symbol: 'DEADCO', interval: '1d' }, undefined, { bulk: wrong, fetch: yahooFetch({}), now: () => NOW });
+    expect(w.c[idxOf(w, '2014-01-31')]).toBe(30);
+    expect(w.warnings.join(' ')).toMatch(/NOT applied/);
+  });
+
   test('S&P series that stops early: the 2011-2026 set continues it, joined on the common day, flagged unadjusted', async () => {
     const b = await loadBulk({ symbol: 'EQR', interval: '1d' }, undefined, { bulk: fixture(), fetch: yahooFetch({}), now: () => NOW });
     const i = idxOf(b, '2018-03-27'), j = idxOf(b, '2018-03-28');

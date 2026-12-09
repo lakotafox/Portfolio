@@ -101,6 +101,10 @@ EMA seeds with the SMA of the first n values (TradingView convention); RSI/ATR/A
 
 ## 5. Metrics (`engine/metrics.js`): `computeMetrics(equity, trades, bars, startIndex, config) -> Metrics`
 Per-bar simple returns r of the equity curve; ppy = periodsPerYear; rf per bar = (1+riskFreeAnnual)^(1/ppy)-1.
+periodsPerYear (2026-12-09): trading days by `assetClass`: crypto 365, fx 260 (24 h on weekdays; the forex-m1 metals and
+CFDs are `fx` too), everything else 252. Intraday: crypto/fx 1440/minutes bars a day; other assets the 6.5 h session
+(round(390/minutes): 1m 390, 5m 78, 1h 7), except `session: 'extended'` bars (minute source), which use the median
+number of bars per New York trading day actually present (`medianBarsPerDay`). Weekly 52 (crypto 365/7), monthly 12.
 ```
 totalReturn, cagr (calendar days: (Eend/E0)^(365.25/days)-1), annualVol (std(r, sample) * sqrt(ppy)),
 sharpe ((mean(r-rf)/std(r)) * sqrt(ppy)), sortino (mean(r-rf) / sqrt(mean(min(0,r-rf)^2)) * sqrt(ppy)),
@@ -305,7 +309,7 @@ Trades record `entryOrder: 'market'|'limit'|'stop'`.
   v2.0.1, SHA-256 checked) into `E:\backtest-beast\cache\bulk`: one CSV per series plus JSON indexes. Format, inputs and merge
   rules: `bb-engine/bulk/README.md`. The data service hands it to the loaders as `deps.bulk = { readText(relPath) }`.
 - Source `bulk` (`data/bulk.js`, daily only): every S&P 500 member since 1968 incl. dead ones (S&P set: total-return adjusted),
-  every US stock 2011-2026 incl. delisted (UNADJUSTED; splits applied only where Yahoo or the S&P set confirms them), Yahoo for live
+  every US stock 2011-2026 incl. delisted (UNADJUSTED; splits applied only where Yahoo, the S&P set or DoltHub's split table confirms them), Yahoo for live
   tickers after the bulk end (join checked, history rescaled to Yahoo). Aliases: `LEH` -> `LEHMQ-201203`, `ENE` -> `ENRNQ-200411` ...
   Bars gain `delisted`, `lastDate`, `otcTailFrom?`, `bulk: { set, via, parts:[{from,to,what}], splitsApplied }`. `adjusted` is true
   only when every bar is total-return adjusted; mixing is never silent (warnings name each part).
@@ -327,12 +331,16 @@ Trades record `entryOrder: 'market'|'limit'|'stop'`.
   The data service hands them to the loaders as `deps.minute`, `deps.forexM1`, `deps.vx` (`readText`, .gz decompressed).
 - Source `minute` (`data/minute.js`): US stocks and ETFs 1992-01 to 2026-01 incl. dead tickers (LEH, ENE, TWTR, SIVB,
   BBBY), intervals `1m, 5m, 15m, 30m, 1h` (aggregated on BB from the 1-minute bars, buckets aligned to 09:30 New York)
-  and `1d` (the store's daily file: one row per New York date). `session: 'regular'` (default; bars opening 09:30-15:59
-  New York, 390 a day) or `'extended'` (04:00-20:00). The store is UNADJUSTED: splits are applied only when Yahoo (live
-  tickers) or the bulk S&P 500 set (its closes or its split list `sp500-splits.json`, for dead members) confirms a
-  split-like overnight jump; never dividends (`adjusted: false`, `splitsApplied`). Daily and regular-session closes are
-  the 15:59 bar's last trade, not the official closing auction (which prints in the 16:00 bar). Bars gain `session,
-  delisted, lastDate, splitsApplied, window`.
+  and `1d` (the store's daily file: one row per New York date). `session: 'regular'` (default; bars opening 09:30-16:00
+  New York: the 16:00 bar, which holds the closing auction, is folded into the session's last bar at every interval,
+  so 390 bars a day at 1m and the last close is the 16:00 bar's close) or `'extended'` (04:00-20:00, every bar as is). The store is UNADJUSTED: splits are applied only when Yahoo (live
+  tickers), the bulk S&P 500 set (its closes or its split list `sp500-splits.json`, for dead members) or DoltHub's split
+  table (`cache\bulk\splits-dolthub.json`, every US ticker 2014 on, dead ones too) confirms a split-like overnight
+  jump; never dividends (`adjusted: false`, `splitsApplied`). Daily and regular-session closes are the 16:00 bar's last
+  trade (2026-12-09; manifest `dailyRegular: '09:30-16:00'`): the bar holds the closing auction, but a 1-minute OHLC bar
+  cannot single out the auction print, so the close is within cents of the official close, not always equal to it
+  (LEH 2008-09-12: 3.71 vs official 3.65; AAPL 2024-01-02: 185.60 vs 185.64). Bars gain `session, delisted, lastDate,
+  splitsApplied, window`.
 - Source `forex-m1` (`data/forex-m1.js`): 66 HistData instruments (FX, XAU/XAG, WTI/Brent and index CFDs), 2000-2026,
   HistData's EST-without-DST (UTC-5) times converted to UTC by the converter. Intervals `1m, 5m, 15m, 30m, 1h, 4h, 1d`,
   aligned to 17:00 New York (the FX day; a 1d bar's time is its open, the evening before). `assetClass: 'fx'` for every
@@ -346,6 +354,7 @@ Trades record `entryOrder: 'market'|'limit'|'stop'`.
   monthly expiring after the date, rolled at the close of the day before its final settlement date (`rollDays` N: N
   trading days before). `adjust: 'ratio'` (default) | `'difference'` | `'none'`; bars gain `rolls [{ time, from, to,
   gap, gapPct, measuredOn }]`, `contractSegments`, `contracts`, `multiplier: 1000`; a single contract has `contract`.
-  Standard monthlies missing from the downloads (holiday-shifted Tuesday expiries) are listed in the store manifest and
-  named in warnings when the window covers them.
+  Standard monthlies missing from the downloads are listed in the store manifest and named in warnings when the window
+  covers them (none since 2026-12-09: the holiday-shifted Tuesday files 2014-03-18, 2019-03-19, 2022-03-15, 2024-06-18,
+  2025-03-18, 2026-05-19, 2027-05-18 were downloaded).
 - All three are BB only (`bbOnly`, hidden in the browser demo); `searchSymbols` on BB lists their symbols.

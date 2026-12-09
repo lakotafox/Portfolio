@@ -3,20 +3,25 @@
 //
 // - Intervals 1m, 5m, 15m, 30m, 1h are aggregated here from the 1-minute bars (on BB); buckets are aligned to 09:30 New
 //   York (1h bars: 09:30, 10:30 ...). 1d comes from the store's daily file (one row per New York date).
-// - Session: 'regular' (default) keeps the bars that open 09:30 to 15:59 New York (390 per full day); 'extended' keeps
-//   every bar (pre-market from 04:00, after-hours to 20:00).
+// - Session: 'regular' (default) keeps the bars that open 09:30 to 16:00 New York: the 16:00 bar holds the closing
+//   auction print and is folded into the session's last bar at every interval (1m: the 15:59 bar; 390 bars per full
+//   day, the last close = the 16:00 bar's close); 'extended' keeps every bar as it is (pre-market from 04:00,
+//   after-hours to 20:00).
 // - Range: only the year files that overlap [from, to] are read, plus older ones for `warmupBars` bars before `from`.
 //   At most 1,000,000 bars (newest kept) with a warning naming the window that was loaded.
 // - Prices are UNADJUSTED in the store. With `adjusted` (default) splits are applied when a source confirms them:
-//   Yahoo's split-adjusted daily closes for live tickers, the bulk store's S&P 500 set (split-adjusted) for dead ones.
+//   Yahoo's split-adjusted daily closes for live tickers, the bulk store's S&P 500 set (split-adjusted) for dead ones,
+//   DoltHub's split table (cache\bulk\splits-dolthub.json, every US ticker 2014 on, dead ones too).
 //   Unconfirmed split-like jumps stay in the prices and are listed. Dividends are never applied (adjusted: false).
 import { openMinuteStore, resolveMinute, readBars, capWarning, gapsOf, nyOffsetMin, normKey, isoDate, MIN_MS, DAY_MS } from './minute-store.js';
 import { fetchYahoo, confirmSplits } from './bulk.js';
-import { openBulk, resolveEquity, readEquity, CURATED_ALIASES } from './bulk-store.js';
+import { openBulk, resolveEquity, readEquity, CURATED_ALIASES, listConfirms } from './bulk-store.js';
 import { buildBars, MAX_BARS } from './util.js';
 
 export const MINUTE_INTERVALS = { '1m': 1, '5m': 5, '15m': 15, '30m': 30, '1h': 60, '1d': 1440 };
-const SESSIONS = { regular: [570, 960], extended: [240, 1200] };
+const SESSIONS = { regular: [570, 961], extended: [240, 1200] };
+/** Local minute of the closing-auction bar (16:00 New York), folded into the regular session's last bar. */
+export const CLOSE_BAR = 960;
 /** A ticker counts as live when its last bar is within this many days of the store's last bar. */
 const LIVE_DAYS = 10;
 const fmt = (x, d = 4) => (Number.isFinite(x) ? +x.toPrecision(d) : x);
@@ -55,6 +60,17 @@ function dailyBars(D, session) {
   return { t, o, h, l, c, v };
 }
 
+/**
+ * The regular-session note for the warnings. The 16:00 bar holds the closing auction, but a 1-minute bar cannot single
+ * out the auction print: its close is the last trade of 16:00:00-16:00:59, usually within cents of the official close.
+ * Daily files of a store built before 2026-12-09 (no manifest.dailyRegular) still end at the 15:59 bar.
+ */
+export function sessionNote(size, manifest = {}) {
+  if (size < 1440) return 'Regular session (bars opening 09:30 to 16:00 New York). The 16:00 bar, which holds the closing auction, is part of the last bar of the day: its close is the last trade of 16:00:00-16:00:59, within cents of the official close (not always equal).';
+  if (manifest && manifest.dailyRegular === '09:30-16:00') return 'Daily bars from the regular-session minutes (09:30 to 16:00 New York, the 16:00 closing-auction bar included): the close is the 16:00 bar\'s last trade, within cents of the official close (not always equal); the volume includes the auction, not extended hours.';
+  return 'Daily bars from the regular-session minutes (09:30 to 15:59 New York; this store\'s daily files predate the 16:00 bar): the close is the 15:59 bar\'s last trade, not the official closing auction price, and the volume leaves out the auction and extended hours.';
+}
+
 /** New York date (days since 1970-01-01) of a bar open time. */
 const nyDay = (t) => Math.floor((t + nyOffsetMin(t) * MIN_MS) / DAY_MS);
 
@@ -73,11 +89,11 @@ export function applySplitsToBars(cols, splits) {
 /**
  * Sources that can confirm a split: Yahoo's split-adjusted daily closes (live tickers), the bulk store's S&P 500 set
  * (its closes, split-adjusted for most members, and its own split list, which also covers the dead CRSP-era names
- * whose closes are NOT adjusted: LEH, ENE ...).
- * @returns {Promise<{ refs: {Y:{day:number[],c:number[]}, by:string}[], list: {day:number,f:number}[], listBy:string|null }>}
+ * whose closes are NOT adjusted: LEH, ENE ...), and DoltHub's split table (every US ticker incl. dead ones, 2014 on).
+ * @returns {Promise<{ refs: {Y:{day:number[],c:number[]}, by:string}[], list: {day:number,f:number}[], listBy:string|null, dolt: {day:number,f:number}[] }>}
  */
 async function splitSources(entry, live, deps, now) {
-  const out = { refs: [], list: [], listBy: null };
+  const out = { refs: [], list: [], listBy: null, dolt: [] };
   if (live) {
     try { const Y = await fetchYahoo(normKey(entry.s), deps, now); if (Y.day.length) out.refs.push({ Y, by: 'Yahoo' }); } catch { /* below */ }
   }
@@ -97,6 +113,7 @@ async function splitSources(entry, live, deps, now) {
       const withList = [...names].filter((n) => store.spSplits?.get(n)?.length);
       out.list = withList.flatMap((n) => store.spSplits.get(n));
       out.listBy = withList.length ? `the S&P 500 set's split list (${withList.join(', ')})` : null;
+      out.dolt = store.doltSplits?.get(normKey(entry.s)) ?? [];
     } catch { /* no reference */ }
   }
   return out;
@@ -105,7 +122,7 @@ async function splitSources(entry, live, deps, now) {
 /**
  * Split candidates (overnight jumps near a split ratio) checked against the sources: a candidate is confirmed when a
  * split-adjusted reference steps by its factor across that date (bulk.js confirmSplits: median of up to 5 days each
- * side, within 3%), or when the S&P set lists a split within 3 days with a factor within 5%.
+ * side, within 3%), or when the S&P set or DoltHub's split table lists a split within 3 days with a factor within 5%.
  */
 export function checkSplits(cands, dailyRows, src) {
   const out = cands.map((c) => ({ ...c, confirmed: null }));
@@ -115,7 +132,8 @@ export function checkSplits(cands, dailyRows, src) {
   }
   for (const c of out) {
     if (c.confirmed) continue;
-    if (src.list.some((x) => Math.abs(x.day - c.day) <= 3 && Math.abs(Math.log(c.f / x.f)) < 0.05)) c.confirmed = src.listBy;
+    if (listConfirms(src.list, c)) c.confirmed = src.listBy;
+    else if (listConfirms(src.dolt, c)) c.confirmed = 'the DoltHub split table';
   }
   return out;
 }
@@ -153,7 +171,7 @@ export async function loadMinute(q, onProgress = () => {}, deps = {}) {
     cols = { t: all.t.slice(a, z), o: all.o.slice(a, z), h: all.h.slice(a, z), l: all.l.slice(a, z), c: all.c.slice(a, z), v: all.v.slice(a, z) };
     res = { ...(res ?? { capped: null }), n: cols.t.length, t: cols.t };
   } else {
-    const spec = { size, anchor: 570, tz: 'ny', session: SESSIONS[session] };
+    const spec = { size, anchor: 570, tz: 'ny', session: SESSIONS[session], fold: session === 'regular' ? CLOSE_BAR : null };
     res = await readBars(ms, entry, spec, { from: q.from ?? null, to: q.to ?? null, warmupBars, cap }, (f, text) => onProgress(0.05 + 0.75 * f, text));
     cols = { t: res.t, o: res.o, h: res.h, l: res.l, c: res.c, v: res.v };
   }
@@ -169,7 +187,7 @@ export async function loadMinute(q, onProgress = () => {}, deps = {}) {
   if (cands.length && q.adjusted !== false) {
     onProgress(0.85, `${entry.s}: checking ${cands.length} split candidate(s)`);
     const src = await splitSources(entry, live, deps, now);
-    if (src.refs.length || src.list.length) {
+    if (src.refs.length || src.list.length || src.dolt?.length) {
       const D = await readDaily();
       const rows = { d: [], c: [], u: [] };
       for (let i = 0; i < D.d.length; i++) { const c = D.c[i] > 0 ? D.c[i] : D.ec[i]; if (c > 0) { rows.d.push(D.d[i]); rows.c.push(c); rows.u.push(1); } }
@@ -188,9 +206,7 @@ export async function loadMinute(q, onProgress = () => {}, deps = {}) {
   for (const [a, b] of gapsOf(entry)) warnings.push(`${entry.s} has no bars from ${isoDate(a * MIN_MS)} to ${isoDate(b * MIN_MS)}: possibly two different companies under the same ticker.`);
   const delisted = !live;
   if (delisted) warnings.push(`${entry.s}: the last bar is ${isoDate(entry.last * MIN_MS)} (delisted or renamed; the store runs to ${isoDate(ms.endM * MIN_MS)}).`);
-  if (session === 'regular') warnings.push(size < 1440
-    ? 'Regular session only (bars opening 09:30 to 15:59 New York). The 16:00 closing auction prints in the 16:00 bar (after hours), so the 15:59 close can differ from the official close: by a few cents, more on volatile days.'
-    : 'Daily bars from the regular-session minutes (09:30 to 15:59 New York): the close is the 15:59 bar\'s last trade, not the official closing auction price, and the volume leaves out the auction and extended hours.');
+  if (session === 'regular') warnings.push(sessionNote(size, ms.manifest));
 
   const meta = {
     symbol: entry.s, name: `${entry.s} (1-minute store${delisted ? ', delisted' : ''})`, source: 'minute', interval, adjusted: false,

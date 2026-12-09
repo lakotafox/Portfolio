@@ -6,13 +6,14 @@
 //      price ratio on the common day. Those rows are UNADJUSTED: dividends after the join are not included, splits only
 //      where Yahoo confirms them. The result is then flagged adjusted = false and says so in warnings.
 //   3. Tickers the S&P set does not have come from the 2011-2026 set: unadjusted (adjusted = false). Split-like jumps
-//      are applied only when Yahoo (live tickers) or the S&P set's split column confirms them; the others are listed.
+//      are applied only when Yahoo (live tickers), the S&P set's split column or DoltHub's split table (any ticker,
+//      dead ones too, 2014 on: cache\bulk\splits-dolthub.json) confirms them; the others are listed.
 //   4. Live tickers continue with Yahoo after the bulk end date. The join is checked on up to 20 common days (the price
 //      ratio must be stable within 1.5%; otherwise it is another listing under the same ticker and nothing is joined),
 //      and the whole history is rescaled by that ratio, so prices line up with Yahoo's today (adjusted and unadjusted).
 //   5. Dead series are flagged `delisted`; a trading halt followed by a collapse (SIVB 2023-03) marks the post-halt
 //      OTC tail in warnings and `otcTailFrom`.
-import { openBulk, resolveEquity, readEquity, isoDay, DAY, BAR_OFFSET_MS, LIVE_DAYS } from './bulk-store.js';
+import { openBulk, resolveEquity, readEquity, isoDay, DAY, BAR_OFFSET_MS, LIVE_DAYS, listConfirms, normSymbol, baseSymbol } from './bulk-store.js';
 import { buildBars, sliceRange } from './util.js';
 
 const DEAD_SUFFIX = /-\d{6}$/;
@@ -147,7 +148,7 @@ export async function loadBulk(q, onProgress = () => {}, deps = {}) {
 
   // 3) split candidates in unadjusted rows
   const candNames = [...new Set([e.set === 'us' ? e.s : null, ce ? ce.s : null].filter(Boolean))];
-  let cands = candNames.flatMap((s) => store.splits.get(s) ?? []).filter((s) => rows.u[rows.d.findIndex((d) => d >= s.day)] === 1);
+  let cands = candNames.flatMap((s) => (store.splits.get(s) ?? []).map((x) => ({ ...x, name: s }))).filter((s) => rows.u[rows.d.findIndex((d) => d >= s.day)] === 1);
 
   // 4) Yahoo after the bulk end, for live tickers when the requested range goes past it
   let lastDay = rows.d[rows.d.length - 1];
@@ -159,6 +160,10 @@ export async function loadBulk(q, onProgress = () => {}, deps = {}) {
     try { Y = await fetchYahoo(e.s, deps, now); } catch (err) { yahooNote = `no Yahoo data after ${isoDay(lastDay)} (${err.message})`; }
   }
   if (Y && cands.length) cands = confirmSplits(rows, cands, Y);
+  // what Yahoo did not confirm (dead tickers have no Yahoo): the S&P set's stock_splits (conf), then DoltHub's split table
+  cands = cands.map((s) => (s.confirmed ? s
+    : s.conf ? { ...s, confirmed: s.conf }
+      : listConfirms(store.doltSplits?.get(normSymbol(baseSymbol(s.name))), s) ? { ...s, confirmed: 'dolthub' } : s));
   const applied = cands.filter((s) => s.confirmed);
   applySplits(rows, applied);
   const unconfirmed = cands.filter((s) => !s.confirmed);

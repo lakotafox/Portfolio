@@ -69,6 +69,9 @@ $manifest | Add-Member sources ([ordered]@{
 $manifest | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 (Join-Path $tmp 'manifest.json')
 
 # ---- swap in ----
+# DoltHub's split table is fetched separately (fetch-splits-dolthub.ps1): keep it across rebuilds
+$dolt = Join-Path $dest 'splits-dolthub.json'
+if (Test-Path $dolt) { Copy-Item $dolt (Join-Path $tmp 'splits-dolthub.json') }
 if (Test-Path $old) { Remove-Item -Recurse -Force $old }
 if (Test-Path $dest) { Rename-Item $dest 'bulk.old' }
 Rename-Item $tmp 'bulk'

@@ -7,7 +7,9 @@
 //   index.json                    [{ k, s, first_m, last_m, n, files: [[y, n, first_m, last_m], ...] }]  one row per symbol
 //   y=<YYYY>/k=<key>/p0.csv.gz    m,o,h,l,c,v   m = minutes since 1970-01-01 UTC = the bar's OPEN time
 //   daily/k=<key>/p0.csv.gz       (stocks) d,o,h,l,c,v,n,eo,eh,el,ec,ev,en: one row per New York date; o..n = regular
-//                                 session (bars opening 09:30 to 15:59), eo..en = every bar of that date (04:00 to 20:00)
+//                                 session (bars opening 09:30 to 16:00: the 16:00 bar holds the closing auction; stores
+//                                 built before 2026-12-09 without manifest.dailyRegular stop at 15:59), eo..en = every
+//                                 bar of that date (04:00 to 20:00)
 //   splits.json                   (stocks) [{ k, d, f, r }] split-like overnight jumps (candidates, never applied unconfirmed)
 //
 // Loading a date range reads only the year files that overlap it (plus enough older ones for the warm-up bars), so a
@@ -173,11 +175,13 @@ export function filesFor(entry, fromM = -Infinity, toM = Infinity) {
  *           anchor?:number,        // local minute of day the buckets are aligned to (stocks 570 = 09:30, forex 1020 = 17:00)
  *           tz?:'ny'|'utc',        // clock the anchor and the session refer to
  *           session?:[number,number]|null, // keep only minutes whose local minute of day is in [from, to)
+ *           fold?:number|null,     // local minute of day whose bar joins the bucket before it (stocks: 960, the 16:00
+ *                                  // closing-auction bar, becomes part of the session's last bar at every interval)
  *           stampShift?:number }} opt  // minutes added to the bucket start for the bar time (daily stock bars: session open)
  * @returns {{ t:Float64Array, o:Float64Array, h:Float64Array, l:Float64Array, c:Float64Array, v:Float64Array, b:Float64Array, n:number }}
  *   t = bar OPEN time (ms UTC) = start of the bucket (+ stampShift), b = bucket id (to join chunks)
  */
-export function resampleMinutes(cols, { size, anchor = 0, tz = 'ny', session = null, stampShift = 0 }) {
+export function resampleMinutes(cols, { size, anchor = 0, tz = 'ny', session = null, fold = null, stampShift = 0 }) {
   const N = cols.m.length;
   const t = new Float64Array(N), o = new Float64Array(N), h = new Float64Array(N), l = new Float64Array(N), c = new Float64Array(N), v = new Float64Array(N), b = new Float64Array(N);
   let k = -1, cur = NaN;
@@ -185,10 +189,11 @@ export function resampleMinutes(cols, { size, anchor = 0, tz = 'ny', session = n
   for (let i = 0; i < N; i++) {
     const m = cols.m[i];
     const off = ny ? nyOffsetMin(m * MIN_MS) : 0;
-    const L = m + off;
-    if (session) {
+    let L = m + off;
+    if (session || fold != null) {
       const mod = L - Math.floor(L / 1440) * 1440;
-      if (mod < session[0] || mod >= session[1]) continue;
+      if (session && (mod < session[0] || mod >= session[1])) continue;
+      if (mod === fold) L -= 1; // bucket it with the minute before (same bar when that minute traded)
     }
     const id = size === 1 ? L : Math.floor((L - anchor) / size);
     if (id !== cur) {

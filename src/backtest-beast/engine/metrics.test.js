@@ -1,14 +1,19 @@
 import { describe, expect, test } from 'bun:test';
-import { computeMetrics, periodsPerYear, deflatedSharpe, probabilisticSharpe, normCdf, normInv, quantile, monthlyReturns } from './metrics.js';
+import { computeMetrics, periodsPerYear, medianBarsPerDay, tradingDaysPerYear, deflatedSharpe, probabilisticSharpe, normCdf, normInv, quantile, monthlyReturns } from './metrics.js';
 import { DAY, T0 } from './test-helpers.js';
 
 const close = (a, b, d = 9) => expect(a).toBeCloseTo(b, d);
 const barsOf = (n, extra = {}) => ({ interval: '1d', assetClass: 'crypto', t: Float64Array.from({ length: n }, (_, i) => T0 + i * DAY), ...extra });
 
 describe('periodsPerYear', () => {
-  test('crypto / fx trade 365 days, everything else 252', () => {
+  test('crypto trades 365 days, fx 260 weekdays (24 h), everything else 252', () => {
     expect(periodsPerYear({ interval: '1d', assetClass: 'crypto', t: new Float64Array(2) })).toBe(365);
-    expect(periodsPerYear({ interval: '1d', assetClass: 'fx', t: new Float64Array(2) })).toBe(365);
+    expect(periodsPerYear({ interval: '1d', assetClass: 'fx', t: new Float64Array(2) })).toBe(260);
+    expect(periodsPerYear({ interval: '1h', assetClass: 'fx', t: new Float64Array(2) })).toBe(260 * 24);
+    expect(periodsPerYear({ interval: '1m', assetClass: 'fx', t: new Float64Array(2) })).toBe(260 * 1440);
+    expect(periodsPerYear({ interval: '4h', assetClass: 'fx', t: new Float64Array(2) })).toBe(260 * 6);
+    expect(periodsPerYear({ interval: '1w', assetClass: 'fx', t: new Float64Array(2) })).toBe(52);
+    expect(periodsPerYear({ interval: '1w', assetClass: 'crypto', t: new Float64Array(2) })).toBeCloseTo(365 / 7, 12);
     expect(periodsPerYear({ interval: '1d', assetClass: 'equity', t: new Float64Array(2) })).toBe(252);
     expect(periodsPerYear({ interval: '1h', assetClass: 'crypto', t: new Float64Array(2) })).toBe(365 * 24);
     // 6.5 h session: 1h -> 6.5 -> 7 bars/day; 5m -> 78; 30m -> 13
@@ -17,6 +22,22 @@ describe('periodsPerYear', () => {
     expect(periodsPerYear({ interval: '30m', assetClass: 'equity', t: new Float64Array(2) })).toBe(252 * 13);
     expect(periodsPerYear({ interval: '1w', assetClass: 'equity', t: new Float64Array(2) })).toBe(52);
     expect(periodsPerYear({ interval: '1M', assetClass: 'crypto', t: new Float64Array(2) })).toBe(12);
+  });
+  test('US stocks: regular session = 390 one-minute bars a day; extended hours = the median bars per day present', () => {
+    expect(periodsPerYear({ interval: '1m', assetClass: 'equity', session: 'regular', t: new Float64Array(2) })).toBe(252 * 390);
+    expect(periodsPerYear({ interval: '5m', assetClass: 'equity', session: 'regular', t: new Float64Array(2) })).toBe(252 * 78);
+    // extended 1m bars, New York 04:00-20:00 (summer and winter days), with a thin day and a half day: median = 900
+    const t = [];
+    const nyDay = (y, mo, d, dst, n, from = 240) => { for (let i = 0; i < n; i++) t.push(Date.UTC(y, mo, d) + (from + i - (dst ? -240 : -300)) * 60000); };
+    nyDay(2024, 6, 1, true, 900); nyDay(2024, 6, 2, true, 950); nyDay(2024, 6, 3, true, 300); nyDay(2024, 11, 2, false, 900); nyDay(2024, 11, 3, false, 880);
+    const ext = { interval: '1m', assetClass: 'equity', session: 'extended', tz: 'America/New_York', t: Float64Array.from(t) };
+    expect(medianBarsPerDay(ext.t, -300)).toBe(900);
+    expect(periodsPerYear(ext)).toBe(252 * 900);
+    // a whole 04:00-20:00 day (960 bars) stays one New York day in summer (08:00 UTC to 00:00 UTC next day)
+    expect(medianBarsPerDay(Float64Array.from([0, 1, 2].flatMap((k) => Array.from({ length: 960 }, (_, i) => Date.UTC(2024, 6, 1 + k) + (240 + i + 240) * 60000))), -300)).toBe(960);
+    // too little data to measure: the regular-session count
+    expect(periodsPerYear({ interval: '1m', assetClass: 'equity', session: 'extended', t: new Float64Array(5) })).toBe(252 * 390);
+    expect(tradingDaysPerYear('etf')).toBe(252);
   });
   test('unknown interval falls back to the median bar spacing', () => {
     const t = Float64Array.from([0, 4, 8, 12, 16].map((h) => h * 3600000)); // 4h bars

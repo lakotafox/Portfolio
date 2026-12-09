@@ -11,7 +11,8 @@ COPY (
   FROM files GROUP BY k ORDER BY k
 ) TO 'cache/minute.tmp/index.json' (FORMAT json, ARRAY true);
 
--- daily\k=<key>\p0.csv.gz: d = New York date (days since 1970-01-01); o..n regular session, eo..en every bar of the date
+-- daily\k=<key>\p0.csv.gz: d = New York date (days since 1970-01-01); o..n regular session (09:30-16:00 incl. the
+-- 16:00 closing-auction bar), eo..en every bar of the date
 COPY (SELECT k, d, o, h, l, c, v, n, eo, eh, el, ec, ev, en FROM daily ORDER BY k, d)
   TO 'cache/minute.tmp/daily' (FORMAT csv, HEADER true, COMPRESSION gzip, PARTITION_BY (k), FILENAME_PATTERN 'p{i}');
 
@@ -32,7 +33,7 @@ SELECT k, d, round(f, 6) AS f, round(ro, 6) AS r FROM m WHERE rk = 1;
 COPY (SELECT k, d, f, r FROM cand ORDER BY k, d) TO 'cache/minute.tmp/splits.json' (FORMAT json, ARRAY true);
 
 COPY (
-  SELECT 1 AS version, version() AS duckdb,
+  SELECT 1 AS version, version() AS duckdb, '09:30-16:00' AS dailyRegular,
          strftime(to_timestamp((SELECT min(first_m) FROM files) * 60), '%Y-%m-%dT%H:%MZ') AS firstBar,
          strftime(to_timestamp((SELECT max(last_m) FROM files) * 60), '%Y-%m-%dT%H:%MZ') AS lastBar,
          (SELECT count(DISTINCT k) FROM files) AS tickers, (SELECT count(*) FROM files) AS yearFiles,

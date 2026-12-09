@@ -18,6 +18,18 @@ export const DEFAULT_ORIGINS = [
   'http://localhost:5173', 'http://127.0.0.1:5173', 'http://localhost:4173', 'http://127.0.0.1:4173',
 ];
 
+/**
+ * RAM in GB from Deno.systemMemoryInfo(). On Windows Deno reports `available: 0` (it fills only total and free, free =
+ * the OS's available physical memory), on Linux `available` is the right figure and `free` excludes the page cache.
+ * @param {{total?:number, free?:number, available?:number}|null} m
+ */
+export function memoryGB(m) {
+  const GB = 1024 ** 3;
+  if (!m || !(m.total > 0)) return { ramGB: null, freeRamGB: null };
+  const free = m.available > 0 ? m.available : m.free;
+  return { ramGB: +(m.total / GB).toFixed(1), freeRamGB: Number.isFinite(free) && free >= 0 ? +(free / GB).toFixed(1) : null };
+}
+
 export function isWindows() {
   return globalThis.Deno?.build?.os === 'windows' || globalThis.process?.platform === 'win32';
 }

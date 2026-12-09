@@ -9,6 +9,8 @@
 //   membership.json    [{ s, start, end }] S&P 500 membership intervals, end exclusive (null = member today)
 //   futures.json       [{ i, description, pointsize, currency, assetClass, region, first, last, n }]
 //   sp500-splits.json  [{ s, d, f }] the S&P set's split events (f = 2 for 2:1); optional (stores built before 2026-12-09 lack it)
+//   splits-dolthub.json [{ s, d, f, to, for }] DoltHub post-no-preference/stocks split table (f = to / for: 2 for 2:1, 0.125
+//                      for 1:8), 2014 on, every US ticker incl. dead ones; fetched by fetch-splits-dolthub.ps1; optional
 //   eq/k=<k>/p0.csv    d,o,h,l,c,v[,a]  d = days since 1970-01-01; empty o/h/l = close-only bar; a = total-return close
 //   fut/k=fut_<i>/p0.csv  d,adj,price,contract,fwd,fwdc
 
@@ -41,6 +43,13 @@ const DEAD_SUFFIX = /-(\d{6})$/;
 /** 'LEHMQ-201203' -> 'LEHMQ' (dead-ticker month suffix removed), others unchanged. */
 export const baseSymbol = (s) => s.replace(DEAD_SUFFIX, '');
 
+/**
+ * Does a split list (DoltHub, the S&P set's own list) confirm a measured split-like jump? Same rule everywhere: an
+ * event within 3 days whose factor is within 5% of the jump's.
+ * @param {{day:number,f:number}[]|undefined} list  @param {{day:number,f:number}} c
+ */
+export const listConfirms = (list, c) => !!list && list.some((x) => Math.abs(x.day - c.day) <= 3 && Math.abs(Math.log(c.f / x.f)) < 0.05);
+
 const memo = new WeakMap();
 
 /**
@@ -59,8 +68,8 @@ export function openBulk(bulk) {
 }
 
 async function buildIndex(bulk) {
-  const [manifestText, eqText, splitText, memText, futText, spSplitText] = await Promise.all(
-    ['manifest.json', 'equities.json', 'splits.json', 'membership.json', 'futures.json', 'sp500-splits.json'].map((f) => bulk.readText(f).catch((e) => {
+  const [manifestText, eqText, splitText, memText, futText, spSplitText, doltText] = await Promise.all(
+    ['manifest.json', 'equities.json', 'splits.json', 'membership.json', 'futures.json', 'sp500-splits.json', 'splits-dolthub.json'].map((f) => bulk.readText(f).catch((e) => {
       if (f === 'manifest.json' || f === 'equities.json') throw new Error(`bulk store: cannot read ${f} (${e.message}); run bb-engine/bulk/convert.ps1 on BB`);
       return '[]';
     })),
@@ -88,6 +97,14 @@ async function buildIndex(bulk) {
     if (!spSplits.has(r.s)) spSplits.set(r.s, []);
     spSplits.get(r.s).push({ day: dayOf(r.d), f: +r.f });
   }
+  // DoltHub's split table (post-no-preference/stocks, 2014 on) by ticker as it traded then (BRK.B -> BRK-B); optional
+  const doltSplits = new Map();
+  for (const r of parseJson(doltText, 'splits-dolthub.json')) {
+    if (!(r.f > 0) || r.f === 1) continue;
+    const k = normSymbol(r.s);
+    if (!doltSplits.has(k)) doltSplits.set(k, []);
+    doltSplits.get(k).push({ day: dayOf(r.d), f: +r.f });
+  }
   // dead S&P tickers by their base symbol (XLNX -> XLNX-202202), newest last
   const byBase = new Map();
   for (const x of sp.values()) {
@@ -100,7 +117,7 @@ async function buildIndex(bulk) {
   const aliases = new Map(Object.entries(CURATED_ALIASES).filter(([, t]) => sp.has(t)));
   const aliasesOf = new Map();
   for (const [a, t] of aliases) { if (!aliasesOf.has(t)) aliasesOf.set(t, []); aliasesOf.get(t).push(a); }
-  return { bulk, manifest, ends, sp, us, cont, splits, spSplits, membership, futures, byBase, aliases, aliasesOf };
+  return { bulk, manifest, ends, sp, us, cont, splits, spSplits, doltSplits, membership, futures, byBase, aliases, aliasesOf };
 }
 
 /**
