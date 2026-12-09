@@ -32,7 +32,9 @@ SELECT {{YEAR}} AS y, k, any_value(s) AS s, count(*) AS n, count(DISTINCT m) AS 
 FROM yr GROUP BY k;
 
 -- Daily bars per New York date: regular session = bars opening 09:30 to 16:00 New York (390 one-minute bars plus the
--- 16:00 bar, which holds the closing auction print), e* = every bar of that date (pre-market from 04:00, after-hours to 20:00).
+-- 16:00 bar, which holds the closing auction print; on the NYSE early-close days of early_close, nyse-early-closes.sql,
+-- 09:30 to the early close, e.g. 13:00, that bar holding the auction), e* = every bar of that date (pre-market from
+-- 04:00, after-hours to 20:00).
 DELETE FROM daily WHERE d BETWEEN (DATE '{{YEAR}}-01-01' - DATE '1970-01-01') AND (DATE '{{YEAR}}-12-31' - DATE '1970-01-01');
 INSERT INTO daily
 SELECT k, d,
@@ -41,8 +43,10 @@ SELECT k, d,
        arg_min(o, m), max(h), min(l), arg_max(c, m), sum(v), count(*),
        min(m) FILTER (WHERE rth), max(m) FILTER (WHERE rth), min(m), max(m)
 FROM (
-  SELECT k, m, o, h, l, c, v, (lt::DATE - DATE '1970-01-01') AS d, (hour(lt) * 60 + minute(lt)) BETWEEN 570 AND 960 AS rth
-  FROM (SELECT *, timezone('America/New_York', to_timestamp(m * 60)) AS lt FROM yr)
+  SELECT k, m, o, h, l, c, v, (lt::DATE - DATE '1970-01-01') AS d,
+         (hour(lt) * 60 + minute(lt)) BETWEEN 570 AND coalesce(e.close_min, 960) AS rth
+  FROM (SELECT *, timezone('America/New_York', to_timestamp(m * 60)) AS lt FROM yr) z
+  LEFT JOIN early_close e ON e.d = z.lt::DATE
 )
 GROUP BY k, d;
 

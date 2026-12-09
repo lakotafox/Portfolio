@@ -1,6 +1,7 @@
 -- Backtest Beast forex store (HistData.com ASCII 1-minute bars), final part: convert-forex.ps1 runs the header below,
 -- forex-pair.sql once per instrument, then the rest of this file (index, manifest, checks). Working directory = the BB
--- root. Output: cache\forex-m1.tmp\y=<YYYY>\k=<PAIR>\p0.csv.gz  m,o,h,l,c,v (m = minutes since 1970-01-01 UTC),
+-- root. Output: cache\forex-m1.tmp\y=<YYYY>\k=<PAIR>\p0.csv.gz  m,o,h,l,c,v (m = minutes since 1970-01-01 on HistData's
+-- clock + 5 h: UTC in winter, one hour ahead during summer time, corrected by the loader: data/forex-m1.js histDataToUtc),
 -- index.json, manifest.json; same layout as the minute store (bb-engine/bulk/README.md).
 -- HEADER (before the pair blocks)
 SET TimeZone = 'UTC';
@@ -13,7 +14,7 @@ COPY (
 ) TO 'cache/forex-m1.tmp/index.json' (FORMAT json, ARRAY true);
 
 COPY (
-  SELECT 1 AS version, version() AS duckdb, 'HistData.com ASCII M1, EST without DST (UTC-5) converted to UTC' AS source,
+  SELECT 1 AS version, version() AS duckdb, 'HistData.com ASCII M1, HistData clock + 5 h (the loader removes its summer-time hour)' AS source,
          strftime(to_timestamp((SELECT min(first_m) FROM files) * 60), '%Y-%m-%dT%H:%MZ') AS firstBar,
          strftime(to_timestamp((SELECT max(last_m) FROM files) * 60), '%Y-%m-%dT%H:%MZ') AS lastBar,
          (SELECT count(DISTINCT k) FROM files) AS pairs, (SELECT count(*) FROM files) AS yearFiles,

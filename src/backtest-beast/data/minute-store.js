@@ -5,11 +5,13 @@
 //
 //   manifest.json                 build info (counts, dates, seconds)
 //   index.json                    [{ k, s, first_m, last_m, n, files: [[y, n, first_m, last_m], ...] }]  one row per symbol
-//   y=<YYYY>/k=<key>/p0.csv.gz    m,o,h,l,c,v   m = minutes since 1970-01-01 UTC = the bar's OPEN time
+//   y=<YYYY>/k=<key>/p0.csv.gz    m,o,h,l,c,v   m = minutes since 1970-01-01 UTC = the bar's OPEN time (forex: HistData's
+//                                 clock + 5 h, which the loader turns into UTC: forex-m1.js histDataToUtc)
 //   daily/k=<key>/p0.csv.gz       (stocks) d,o,h,l,c,v,n,eo,eh,el,ec,ev,en: one row per New York date; o..n = regular
-//                                 session (bars opening 09:30 to 16:00: the 16:00 bar holds the closing auction; stores
-//                                 built before 2026-12-09 without manifest.dailyRegular stop at 15:59), eo..en = every
-//                                 bar of that date (04:00 to 20:00)
+//                                 session (bars opening 09:30 to 16:00: the 16:00 bar holds the closing auction; on NYSE
+//                                 early-close days 09:30 to 13:00 with the 13:00 auction bar, manifest.dailyEarlyCloses;
+//                                 stores built before 2026-12-09 without manifest.dailyRegular stop at 15:59), eo..en =
+//                                 every bar of that date (04:00 to 20:00)
 //   splits.json                   (stocks) [{ k, d, f, r }] split-like overnight jumps (candidates, never applied unconfirmed)
 //
 // Loading a date range reads only the year files that overlap it (plus enough older ones for the warm-up bars), so a
@@ -154,10 +156,16 @@ export function parseMinuteCsv(text) {
     n++;
   }
   const out = { m: m.slice(0, n), o: o.slice(0, n), h: h.slice(0, n), l: l.slice(0, n), c: c.slice(0, n), v: v.slice(0, n) };
-  if (sorted) return out;
-  const idx = Array.from({ length: n }, (_, i) => i).sort((a, b) => out.m[a] - out.m[b] || a - b);
-  const keep = idx.filter((x, j) => j + 1 >= idx.length || out.m[idx[j + 1]] !== out.m[x]);
-  for (const key of Object.keys(out)) out[key] = Float64Array.from(keep, (i) => out[key][i]);
+  return sorted ? out : sortMinutes(out);
+}
+
+/** Sort minute columns by m (stable); of equal minutes the last row wins. Returns new columns. */
+export function sortMinutes(cols) {
+  const n = cols.m.length;
+  const idx = Array.from({ length: n }, (_, i) => i).sort((a, b) => cols.m[a] - cols.m[b] || a - b);
+  const keep = idx.filter((x, j) => j + 1 >= idx.length || cols.m[idx[j + 1]] !== cols.m[x]);
+  const out = {};
+  for (const key of Object.keys(cols)) out[key] = Float64Array.from(keep, (i) => cols[key][i]);
   return out;
 }
 
@@ -177,23 +185,34 @@ export function filesFor(entry, fromM = -Infinity, toM = Infinity) {
  *           session?:[number,number]|null, // keep only minutes whose local minute of day is in [from, to)
  *           fold?:number|null,     // local minute of day whose bar joins the bucket before it (stocks: 960, the 16:00
  *                                  // closing-auction bar, becomes part of the session's last bar at every interval)
+ *           closeOn?:((day:number)=>number|null)|null, // per local date (days since 1970): the minute the session closes
+ *                                  // early (stocks: NYSE 13:00 days, data/nyse-calendar.js); that day the session ends
+ *                                  // with that bar and it is the one folded (the closing auction), null = the usual
  *           stampShift?:number }} opt  // minutes added to the bucket start for the bar time (daily stock bars: session open)
  * @returns {{ t:Float64Array, o:Float64Array, h:Float64Array, l:Float64Array, c:Float64Array, v:Float64Array, b:Float64Array, n:number }}
  *   t = bar OPEN time (ms UTC) = start of the bucket (+ stampShift), b = bucket id (to join chunks)
  */
-export function resampleMinutes(cols, { size, anchor = 0, tz = 'ny', session = null, fold = null, stampShift = 0 }) {
+export function resampleMinutes(cols, { size, anchor = 0, tz = 'ny', session = null, fold = null, closeOn = null, stampShift = 0 }) {
   const N = cols.m.length;
   const t = new Float64Array(N), o = new Float64Array(N), h = new Float64Array(N), l = new Float64Array(N), c = new Float64Array(N), v = new Float64Array(N), b = new Float64Array(N);
   let k = -1, cur = NaN;
   const ny = tz === 'ny';
+  const early = session && typeof closeOn === 'function';
+  let eDay = NaN, sEnd = session ? session[1] : 0, fMin = fold;
   for (let i = 0; i < N; i++) {
     const m = cols.m[i];
     const off = ny ? nyOffsetMin(m * MIN_MS) : 0;
     let L = m + off;
     if (session || fold != null) {
-      const mod = L - Math.floor(L / 1440) * 1440;
-      if (session && (mod < session[0] || mod >= session[1])) continue;
-      if (mod === fold) L -= 1; // bucket it with the minute before (same bar when that minute traded)
+      const day = Math.floor(L / 1440), mod = L - day * 1440;
+      if (early && day !== eDay) {
+        eDay = day;
+        const x = closeOn(day);
+        sEnd = x == null ? session[1] : Math.min(session[1], x + 1);
+        fMin = x == null || fold == null ? fold : x;
+      }
+      if (session && (mod < session[0] || mod >= sEnd)) continue;
+      if (mod === fMin) L -= 1; // bucket it with the minute before (same bar when that minute traded)
     }
     const id = size === 1 ? L : Math.floor((L - anchor) / size);
     if (id !== cur) {
@@ -240,7 +259,8 @@ const lowerBound = (t, x) => { let lo = 0, hi = t.length; while (lo < hi) { cons
 /**
  * Read a symbol's bars for [from, to] (bar open times, ms; null = open end) at a resampling spec, reading only the
  * year files needed: newest first, until the range plus `warmupBars` bars before `from` are covered, or until more
- * than `cap` bars are in hand (older ones would be cut anyway).
+ * than `cap` bars are in hand (older ones would be cut anyway). `spec` = resampleMinutes options plus
+ * `clock?: (m: Float64Array) => void`, which turns a file's stored minutes into UTC minutes in place (forex-m1.js).
  * @returns {Promise<{ t, o, h, l, c, v, n, inRange:number, capped:null|{ kept:number, wanted:number }, filesRead:number }>}
  *   n = bars returned (warm-up included), inRange = bars in [from, to]
  */
@@ -254,7 +274,11 @@ export async function readBars(ms, entry, spec, { from = null, to = null, warmup
   for (const f of files) {
     if (from != null && f[3] < fromM - pad && before > warmupBars) break;
     onProgress(read / Math.max(1, files.length), `${entry.s}: reading ${f[0]}`);
-    const cols = parseMinuteCsv(await ms.store.readText(`y=${f[0]}/k=${entry.k}/p0.csv.gz`));
+    let cols = parseMinuteCsv(await ms.store.readText(`y=${f[0]}/k=${entry.k}/p0.csv.gz`));
+    if (spec.clock) { // the stored minutes are not UTC yet (forex: HistData's clock), fix them before bucketing
+      spec.clock(cols.m);
+      for (let i = 1; i < cols.m.length; i++) if (cols.m[i] <= cols.m[i - 1]) { cols = sortMinutes(cols); break; }
+    }
     read++;
     const r = resampleMinutes(cols, spec);
     chunks.unshift(r);

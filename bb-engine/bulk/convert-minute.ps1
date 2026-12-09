@@ -17,6 +17,7 @@ $ErrorActionPreference = 'Stop'
 $duck = Join-Path $Root 'bin\duckdb.exe'
 $yearSql = Join-Path $PSScriptRoot 'minute-year.sql'
 $finalSql = Join-Path $PSScriptRoot 'minute-final.sql'
+$earlySql = Join-Path $PSScriptRoot 'nyse-early-closes.sql'
 $src = Join-Path $Root 'bulk\minute'
 $cache = Join-Path $Root 'cache'
 $tmp = Join-Path $cache 'minute.tmp'
@@ -27,7 +28,7 @@ $db = Join-Path $Work 'build.duckdb'
 $duckTmp = Join-Path $Work 'duckdb-tmp'
 
 if (-not (Test-Path $duck)) { throw "missing $duck" }
-foreach ($f in @($yearSql, $finalSql, (Join-Path $PSScriptRoot 'minute-check.sql'))) { if (-not (Test-Path $f)) { throw "missing $f" } }
+foreach ($f in @($yearSql, $finalSql, $earlySql, (Join-Path $PSScriptRoot 'minute-check.sql'))) { if (-not (Test-Path $f)) { throw "missing $f" } }
 $inputs = @(Get-ChildItem $src -Filter 'ohlcv_*.parquet' | Sort-Object Name)
 if ($inputs.Count -eq 0) { throw "no ohlcv_*.parquet in $src" }
 $free = (Get-PSDrive ($Root.Substring(0, 1))).Free
@@ -57,6 +58,7 @@ Log ("start: {0} input files, {1:N1} GB, years {2}-{3}, free {4:N0} GB" -f $inpu
 
 Push-Location $Root
 try {
+  Duck $earlySql # table early_close: the NYSE early-close days (the daily rows of minute-year.sql end the session there)
   foreach ($y in $allYears) {
     $done = Join-Path $Work "done-$y"
     if (Test-Path $done) { Log "year $y already done"; continue }

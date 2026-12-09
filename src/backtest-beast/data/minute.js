@@ -6,7 +6,9 @@
 // - Session: 'regular' (default) keeps the bars that open 09:30 to 16:00 New York: the 16:00 bar holds the closing
 //   auction print and is folded into the session's last bar at every interval (1m: the 15:59 bar; 390 bars per full
 //   day, the last close = the 16:00 bar's close); 'extended' keeps every bar as it is (pre-market from 04:00,
-//   after-hours to 20:00).
+//   after-hours to 20:00). On NYSE early-close days (data/nyse-calendar.js: the day after Thanksgiving, Christmas Eve,
+//   the day before Independence Day ..., 13:00) the regular session is 09:30 to 13:00 and the 13:00 bar is the closing
+//   auction bar (210 one-minute bars); the store's daily files follow the same rule (manifest.dailyEarlyCloses).
 // - Range: only the year files that overlap [from, to] are read, plus older ones for `warmupBars` bars before `from`.
 //   At most 1,000,000 bars (newest kept) with a warning naming the window that was loaded.
 // - Prices are UNADJUSTED in the store. With `adjusted` (default) splits are applied when a source confirms them:
@@ -17,6 +19,7 @@ import { openMinuteStore, resolveMinute, readBars, capWarning, gapsOf, nyOffsetM
 import { fetchYahoo, confirmSplits } from './bulk.js';
 import { openBulk, resolveEquity, readEquity, CURATED_ALIASES, listConfirms } from './bulk-store.js';
 import { buildBars, MAX_BARS } from './util.js';
+import { earlyCloseOf } from './nyse-calendar.js';
 
 export const MINUTE_INTERVALS = { '1m': 1, '5m': 5, '15m': 15, '30m': 30, '1h': 60, '1d': 1440 };
 const SESSIONS = { regular: [570, 961], extended: [240, 1200] };
@@ -63,12 +66,17 @@ function dailyBars(D, session) {
 /**
  * The regular-session note for the warnings. The 16:00 bar holds the closing auction, but a 1-minute bar cannot single
  * out the auction print: its close is the last trade of 16:00:00-16:00:59, usually within cents of the official close.
- * Daily files of a store built before 2026-12-09 (no manifest.dailyRegular) still end at the 15:59 bar.
+ * On NYSE early-close days the session ends with the 13:00 bar. Daily files of a store built before 2026-12-09 (no
+ * manifest.dailyRegular) still end at the 15:59 bar; daily files without manifest.dailyEarlyCloses run to 16:00 on
+ * early-close days too (their close is an after-hours trade there).
  */
 export function sessionNote(size, manifest = {}) {
-  if (size < 1440) return 'Regular session (bars opening 09:30 to 16:00 New York). The 16:00 bar, which holds the closing auction, is part of the last bar of the day: its close is the last trade of 16:00:00-16:00:59, within cents of the official close (not always equal).';
-  if (manifest && manifest.dailyRegular === '09:30-16:00') return 'Daily bars from the regular-session minutes (09:30 to 16:00 New York, the 16:00 closing-auction bar included): the close is the 16:00 bar\'s last trade, within cents of the official close (not always equal); the volume includes the auction, not extended hours.';
-  return 'Daily bars from the regular-session minutes (09:30 to 15:59 New York; this store\'s daily files predate the 16:00 bar): the close is the 15:59 bar\'s last trade, not the official closing auction price, and the volume leaves out the auction and extended hours.';
+  const early = 'On NYSE early-close days (the day after Thanksgiving, Christmas Eve, the day before Independence Day ...) the session ends at the early close, 13:00 (a few older ones 14:00 to 15:30), and that bar holds the closing auction.';
+  if (size < 1440) return `Regular session (bars opening 09:30 to 16:00 New York). The 16:00 bar, which holds the closing auction, is part of the last bar of the day: its close is the last trade of 16:00:00-16:00:59, within cents of the official close (not always equal). ${early}`;
+  const stale = manifest && manifest.dailyEarlyCloses ? ` ${early}`
+    : ' This store\'s daily files predate the NYSE early-close calendar: on early-close days (13:00) the daily bar also holds the after-hours bars to 16:00, so its close is an after-hours trade (rebuild them with bb-engine/bulk/rebuild-minute-daily.ps1 -EarlyCloses).';
+  if (manifest && manifest.dailyRegular === '09:30-16:00') return `Daily bars from the regular-session minutes (09:30 to 16:00 New York, the 16:00 closing-auction bar included): the close is the 16:00 bar's last trade, within cents of the official close (not always equal); the volume includes the auction, not extended hours.${stale}`;
+  return `Daily bars from the regular-session minutes (09:30 to 15:59 New York; this store's daily files predate the 16:00 bar): the close is the 15:59 bar's last trade, not the official closing auction price, and the volume leaves out the auction and extended hours.${stale}`;
 }
 
 /** New York date (days since 1970-01-01) of a bar open time. */
@@ -171,7 +179,8 @@ export async function loadMinute(q, onProgress = () => {}, deps = {}) {
     cols = { t: all.t.slice(a, z), o: all.o.slice(a, z), h: all.h.slice(a, z), l: all.l.slice(a, z), c: all.c.slice(a, z), v: all.v.slice(a, z) };
     res = { ...(res ?? { capped: null }), n: cols.t.length, t: cols.t };
   } else {
-    const spec = { size, anchor: 570, tz: 'ny', session: SESSIONS[session], fold: session === 'regular' ? CLOSE_BAR : null };
+    const reg = session === 'regular';
+    const spec = { size, anchor: 570, tz: 'ny', session: SESSIONS[session], fold: reg ? CLOSE_BAR : null, closeOn: reg ? earlyCloseOf : null };
     res = await readBars(ms, entry, spec, { from: q.from ?? null, to: q.to ?? null, warmupBars, cap }, (f, text) => onProgress(0.05 + 0.75 * f, text));
     cols = { t: res.t, o: res.o, h: res.h, l: res.l, c: res.c, v: res.v };
   }

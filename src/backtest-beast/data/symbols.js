@@ -55,8 +55,8 @@ export const SOURCES = {
   },
   'forex-m1': {
     label: 'Forex 1-minute 2000+ (HistData, BB)', bbOnly: true, rangeLoad: true,
-    intervals: ['1m', '5m', '15m', '30m', '1h', '4h', '1d'],
-    history: 'BB only. HistData.com 1-minute bars for 66 FX pairs, gold, silver, oil and index CFDs, 2000 to 2026-11 (EST without daylight saving converted to UTC); 4h and 1d aligned to 17:00 New York. Only the From-To window is loaded (plus 2,000 warm-up bars), at most 1,000,000 bars: empty From = the newest 1,000,000 bars.',
+    intervals: ['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w'],
+    history: 'BB only. HistData.com 1-minute bars for 66 FX pairs, gold, silver, oil and index CFDs, 2000 to 2026-11, in UTC (HistData\'s clock corrected for summer time); 4h, 1d and 1w aligned to 17:00 New York (a day runs 17:00 to 17:00, a week Sunday 17:00 to Friday 17:00, no weekend bars). Only the From-To window is loaded (plus 2,000 warm-up bars), at most 1,000,000 bars: empty From = the newest 1,000,000 bars.',
     assetClasses: ['fx'], example: 'EURUSD',
   },
   'cboe-vx': {

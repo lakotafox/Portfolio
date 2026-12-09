@@ -1,6 +1,7 @@
 // Test fixtures: tiny in-memory minute / forex / VX stores in the exact file formats bb-engine/bulk/minute-year.sql,
 // minute-final.sql, forex.sql and vx.sql write (the .gz files are served as plain text, as data-service.js does).
 import { nyOffsetMin } from './minute-store.js';
+import { earlyCloseOf, EARLY_CLOSE_CALENDAR } from './nyse-calendar.js';
 
 const DAY = 86400000;
 export const dayNo = (iso) => Math.round(Date.parse(`${iso}T00:00:00Z`) / DAY);
@@ -28,13 +29,16 @@ const minuteCsv = (rows) => ['m,o,h,l,c,v', ...rows.map((r) => [r.m, r.o, r.h, r
 
 /**
  * Daily rows exactly as minute-year.sql computes them (New York date; regular session = bars opening 09:30 to 16:00,
- * the 16:00 closing-auction bar included; rthEnd 960 = a store built before 2026-12-09, 09:30 to 15:59).
+ * the 16:00 closing-auction bar included, 09:30 to 13:00 on NYSE early-close days; rthEnd 960 = a store built before
+ * 2026-12-09, 09:30 to 15:59; early = false: daily files built before the early-close calendar).
  */
-export function dailyOf(rows, rthEnd = 961) {
+export function dailyOf(rows, rthEnd = 961, early = true) {
   const by = new Map();
   for (const r of [...rows].sort((a, b) => a.m - b.m)) {
     const L = r.m + nyOffsetMin(r.m * 60000);
-    const d = Math.floor(L / 1440), mod = L - d * 1440, rth = mod >= 570 && mod < rthEnd;
+    const d = Math.floor(L / 1440), mod = L - d * 1440;
+    const ec = early ? earlyCloseOf(d) : null;
+    const rth = mod >= 570 && mod < (ec == null ? rthEnd : ec + 1);
     if (!by.has(d)) by.set(d, { d, o: null, h: -Infinity, l: Infinity, c: null, v: 0, n: 0, eo: r.o, eh: -Infinity, el: Infinity, ec: null, ev: 0, en: 0 });
     const x = by.get(d);
     x.eh = Math.max(x.eh, r.h); x.el = Math.min(x.el, r.l); x.ec = r.c; x.ev += r.v; x.en++;
@@ -47,9 +51,10 @@ export function dailyOf(rows, rthEnd = 961) {
 /**
  * series: [{ s, k?, rows:[{m,o,h,l,c,v}] }]; files are split by New York year (stocks) or UTC year (yearOf: 'utc').
  * splits: [{ k, d (day number), f, r }]. oldDaily: daily files of a store built before 2026-12-09 (regular session
- * 09:30-15:59, no manifest.dailyRegular). Returns { readText, files, reads }.
+ * 09:30-15:59, no manifest.dailyRegular); earlyDaily = false: daily files built before the NYSE early-close calendar
+ * (no manifest.dailyEarlyCloses). Returns { readText, files, reads }.
  */
-export function makeMinuteStore({ series = [], splits = [], manifest = {}, yearOf = 'ny', daily = true, oldDaily = false } = {}) {
+export function makeMinuteStore({ series = [], splits = [], manifest = {}, yearOf = 'ny', daily = true, oldDaily = false, earlyDaily = true } = {}) {
   const files = new Map(), reads = [], index = [];
   for (const x of series) {
     const k = x.k ?? x.s;
@@ -64,10 +69,11 @@ export function makeMinuteStore({ series = [], splits = [], manifest = {}, yearO
       const ms = rows.map((r) => r.m);
       return [y, rows.length, Math.min(...ms), Math.max(...ms)];
     });
-    if (daily) files.set(`daily/k=${k}/p0.csv.gz`, dailyOf(x.rows, oldDaily ? 960 : 961));
+    if (daily) files.set(`daily/k=${k}/p0.csv.gz`, dailyOf(x.rows, oldDaily ? 960 : 961, earlyDaily && !oldDaily));
     index.push({ k, s: x.s, first_m: Math.min(...list.map((f) => f[2])), last_m: Math.max(...list.map((f) => f[3])), n: x.rows.length, files: list });
   }
-  files.set('manifest.json', JSON.stringify({ version: 1, ...(daily && yearOf === 'ny' && !oldDaily ? { dailyRegular: '09:30-16:00' } : {}), ...manifest }));
+  const stocks = daily && yearOf === 'ny' && !oldDaily;
+  files.set('manifest.json', JSON.stringify({ version: 1, ...(stocks ? { dailyRegular: '09:30-16:00' } : {}), ...(stocks && earlyDaily ? { dailyEarlyCloses: EARLY_CLOSE_CALENDAR } : {}), ...manifest }));
   files.set('index.json', JSON.stringify(index));
   files.set('splits.json', JSON.stringify(splits));
   return { files, reads, async readText(rel) { reads.push(rel); if (!files.has(rel)) throw new Error(`ENOENT ${rel}`); return files.get(rel); } };

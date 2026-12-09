@@ -1,9 +1,11 @@
 -- Backtest Beast forex store, ONE instrument (convert-forex.ps1 repeats this block for every pair folder, {{PAIR}} and
 -- {{CSV}} replaced, then appends forex.sql). Working directory = the BB root.
--- Input lines: 'YYYYMMDD HHMMSS;open;high;low;close;volume', time = EST WITHOUT daylight saving (fixed UTC-5), bar open.
+-- Input lines: 'YYYYMMDD HHMMSS;open;high;low;close;volume', time = bar open on HistData's clock, documented as EST
+-- WITHOUT daylight saving (fixed UTC-5). The store keeps that clock + 5 h; the clock is in fact an hour ahead during
+-- summer time (US rules through 2018, EU rules since 2019), which the loader takes off (data/forex-m1.js histDataToUtc).
 CREATE OR REPLACE TEMP TABLE fx AS
 SELECT '{{PAIR}}' AS k,
-       (epoch_ms(strptime(ts, '%Y%m%d %H%M%S')) // 60000)::BIGINT + 300 AS m, -- EST (UTC-5, no DST) -> UTC
+       (epoch_ms(strptime(ts, '%Y%m%d %H%M%S')) // 60000)::BIGINT + 300 AS m, -- HistData clock + 5 h (UTC in winter; the loader fixes summer time)
        o, greatest(h, o, c) AS h, least(l, o, c) AS l, c, coalesce(v, 0) AS v
 FROM read_csv('{{CSV}}/{{PAIR}}/DAT_ASCII_*.csv', delim = ';', header = false, auto_detect = false,
               columns = {'ts': 'VARCHAR', 'o': 'DOUBLE', 'h': 'DOUBLE', 'l': 'DOUBLE', 'c': 'DOUBLE', 'v': 'DOUBLE'})

@@ -4,7 +4,8 @@ import { describe, expect, test } from 'bun:test';
 import { makeMinuteStore, makeVxStore, sessionBars, weekdays, nyMinute, dayNo } from './minute-fixture.js';
 import { nyOffsetMin, resampleMinutes, parseMinuteCsv, openMinuteStore, joinChunks } from './minute-store.js';
 import { loadMinute, searchMinute, sessionNote } from './minute.js';
-import { loadForexM1, searchForexM1, forexKey } from './forex-m1.js';
+import { loadForexM1, searchForexM1, forexKey, histDataShift, histDataToUtc } from './forex-m1.js';
+import { earlyCloseOf } from './nyse-calendar.js';
 import { loadCboeVx, searchCboeVx, openVx, resolveVx } from './cboe-vx.js';
 import { loadBars, searchSymbols, SOURCES } from './index.js';
 import { periodsPerYear } from '../engine/metrics.js';
@@ -84,6 +85,35 @@ describe('resampling', () => {
     const r = resampleMinutes(cols, { size: 1, anchor: 570, tz: 'ny', session: [570, 961], fold: 960 });
     expect(r.n).toBe(390);
     expect(iso(r.t[389])).toBe('2024-01-02 20:59');
+  });
+
+  test('NYSE early-close days: the session ends 13:00 and the 13:00 bar (closing auction) is folded into the last bar', () => {
+    for (const [d, lastUtc] of [['2023-11-24', '2023-11-24 17:59'], ['2024-07-03', '2024-07-03 16:59'], ['2024-12-24', '2024-12-24 17:59']]) {
+      const cols = day(d);
+      const i13 = cols.m.indexOf(nyMinute(d, 13, 0));
+      cols.c[i13] = 555; cols.h[i13] = 556; cols.v[i13] = 7777; // the 13:00 auction print
+      const i16 = cols.m.indexOf(nyMinute(d, 16, 0));
+      cols.c[i16] = 999; cols.h[i16] = 1000; // an after-hours trade at 16:00: not part of that day's session
+      const opt = { anchor: 570, tz: 'ny', session: [570, 961], fold: 960, closeOn: earlyCloseOf };
+      const m1 = resampleMinutes(cols, { ...opt, size: 1 });
+      expect(m1.n).toBe(210);
+      expect(iso(m1.t[209])).toBe(lastUtc); // the 12:59 bar ...
+      expect([m1.o[209], m1.c[209], m1.h[209], m1.v[209]]).toEqual([cols.o[i13 - 1], 555, 556, 100 + 7777]); // ... closes at 13:00
+      expect(Math.max(...m1.h)).toBe(556);
+      for (const [size, n] of [[5, 42], [30, 7], [60, 4]]) {
+        const r = resampleMinutes(cols, { ...opt, size });
+        expect([size, r.n, r.c[n - 1]]).toEqual([size, n, 555]);
+      }
+      // without the calendar the after-hours bars to 16:00 would count (the old behaviour)
+      expect(resampleMinutes(cols, { ...opt, size: 1, closeOn: null }).n).toBe(390);
+      // extended session (the loader passes no calendar there): every bar as it is
+      expect(resampleMinutes(cols, { size: 1, anchor: 570, tz: 'ny', session: [240, 1200] }).n).toBe(960);
+    }
+    // a normal day next to an early close keeps 09:30-16:00
+    const both = day('2023-11-24'), next = day('2023-11-27');
+    for (const k of Object.keys(both)) both[k] = [...both[k], ...next[k]];
+    const r = resampleMinutes(both, { size: 1, anchor: 570, tz: 'ny', session: [570, 961], fold: 960, closeOn: earlyCloseOf });
+    expect(r.n).toBe(210 + 390);
   });
 
   test('a bucket split across two files is joined into one bar', () => {
@@ -202,6 +232,32 @@ describe("source 'minute' (US stocks 1-minute)", () => {
     expect(ext.v[0]).toBe(960 * 100);
   });
 
+  test('NYSE early-close days in 1m and 1d: session 09:30-13:00, close = the 13:00 auction bar; older daily files say so', async () => {
+    const dates = ['2023-11-22', '2023-11-24', '2023-11-27'];
+    const rows = sessionBars(dates, [4, 0], [20, 0], (i) => 50 + (i % 400) * 0.01);
+    const auction = rows.find((r) => r.m === nyMinute('2023-11-24', 13, 0));
+    auction.c = 42.42; auction.h = Math.max(auction.h, 42.42); auction.v = 5000;
+    const late = rows.find((r) => r.m === nyMinute('2023-11-24', 15, 30));
+    late.h = 99; late.c = 98.5; // an after-hours spike that must not count as the regular session
+    const minute = makeMinuteStore({ series: [{ s: 'ACME', rows }] });
+    const deps = { minute, fetch: yahooFetch({}), now: () => NOW };
+    const d = await loadMinute({ symbol: 'ACME', interval: '1d', adjusted: false }, undefined, deps);
+    expect(Array.from(d.t, iso)).toEqual(['2023-11-22 14:30', '2023-11-24 14:30', '2023-11-27 14:30']);
+    const m = await loadMinute({ symbol: 'ACME', interval: '1m', adjusted: false, from: Date.UTC(2023, 10, 24), to: Date.UTC(2023, 10, 24, 23) }, undefined, deps);
+    expect(m.t.length).toBe(210);
+    expect([d.o[1], d.c[1], d.h[1], d.v[1]]).toEqual([m.o[0], 42.42, Math.max(...m.h), 211 * 100 - 100 + 5000]);
+    expect(m.c[209]).toBe(42.42);
+    expect(Math.max(...m.h)).toBeLessThan(99);
+    expect([d.v[0], d.v[2]]).toEqual([391 * 100, 391 * 100]); // full days around it
+    expect(d.warnings.join(' ')).toMatch(/On NYSE early-close days .* the session ends at the early close, 13:00 .*, and that bar holds the closing auction/);
+    // daily files built before the calendar: the after-hours bars to 16:00 are in, and the warning says so
+    const old = makeMinuteStore({ series: [{ s: 'ACME', rows }], earlyDaily: false });
+    const o = await loadMinute({ symbol: 'ACME', interval: '1d', adjusted: false }, undefined, { ...deps, minute: old });
+    expect([o.h[1], o.v[1]]).toEqual([99, 391 * 100 - 100 + 5000]);
+    expect(o.warnings.join(' ')).toMatch(/predate the NYSE early-close calendar/);
+    expect(JSON.parse(old.files.get('manifest.json')).dailyEarlyCloses).toBeUndefined();
+  });
+
   test('daily files of a store built before the 16:00 bar was included say so', async () => {
     const minute = makeMinuteStore({ series: [{ s: 'ACME', rows: sessionBars(['2024-01-02'], [9, 30], [16, 30], () => 10) }], oldDaily: true });
     const d = await loadMinute({ symbol: 'ACME', interval: '1d' }, undefined, { minute, fetch: yahooFetch({}), now: () => NOW });
@@ -247,33 +303,81 @@ describe("source 'minute' (US stocks 1-minute)", () => {
 });
 
 describe("source 'forex-m1' (HistData)", () => {
-  // EURUSD around New Year 2024: Friday 2023-12-29 to Tuesday 2024-01-02, 24 h a day from Sunday 17:00 New York,
-  // files split by UTC year, plus a summer week for the daylight-saving alignment
+  // Rows as HistData's clock + 5 h stores them (forex.sql): the clock is an hour ahead during summer time (US rules
+  // through 2018, EU rules since 2019), so the stored FX week runs Sunday 22:00 to Friday 21:59 except in the US-only
+  // summer weeks since 2019 (stored = UTC there: 21:00 to 20:59).
+  const U = (...a) => Date.UTC(...a);
   function fxFixture() {
     const rows = [];
     let i = 0;
     const add = (fromMs, toMs) => { for (let m = fromMs / 60000; m < toMs / 60000; m++) { const c = 1.1 + (i++ % 100) * 1e-4; rows.push({ m, o: c, h: c + 1e-4, l: c - 1e-4, c, v: 0 }); } };
-    add(Date.UTC(2023, 11, 28, 22), Date.UTC(2023, 11, 29, 22)); // Friday's FX day
-    add(Date.UTC(2023, 11, 31, 22), Date.UTC(2024, 0, 2, 22)); // Sunday 17:00 NY .. Tuesday 17:00 NY
-    add(Date.UTC(2024, 6, 7, 21), Date.UTC(2024, 6, 9, 21)); // summer: Sunday 17:00 EDT = 21:00 UTC
+    add(U(2016, 2, 20, 22), U(2016, 2, 25, 22)); // 2016 US-only summer week (US rules then): stored 22:00, true 21:00
+    add(U(2023, 11, 28, 22), U(2023, 11, 29, 22)); // winter: Friday's FX day
+    add(U(2023, 11, 31, 22), U(2024, 0, 2, 22)); // Sunday 17:00 New York .. Tuesday 17:00, split across two year files
+    add(U(2024, 2, 17, 21), U(2024, 2, 22, 21)); // 2024 US-only summer week (EU rules): stored = UTC, 21:00
+    add(U(2024, 6, 7, 22), U(2024, 6, 12, 22)); // 2024 summer week: stored 22:00, true 21:00 (17:00 EDT)
     return makeMinuteStore({ series: [{ s: 'EURUSD', rows }], yearOf: 'utc', daily: false });
   }
-  test('1d bars run 17:00 to 17:00 New York; a day split across two year files is one bar', async () => {
+  const stamps = (b) => Array.from(b.t, iso);
+  const fxDays = (iso0, n, hh) => Array.from({ length: n }, (_, k) => iso(Date.parse(`${iso0}T${hh}:00Z`) + k * DAY));
+
+  test("HistData's clock: an hour ahead during summer time (US rules through 2018, EU rules since 2019)", () => {
+    const sh = (...a) => histDataShift(U(...a) / 60000);
+    expect(sh(2024, 6, 5, 13, 30)).toBe(60);  // payrolls 2024-07-05 08:30 EDT = 12:30 UTC, stored 13:30
+    expect(sh(2024, 2, 15, 12, 30)).toBe(0);  // 2024-03-15: US summer time, EU winter time -> stored = UTC
+    expect(sh(2024, 9, 31, 12, 30)).toBe(0);  // 2024-10-31: EU back on winter time, US not yet
+    expect(sh(2024, 0, 5, 13, 30)).toBe(0);   // winter
+    expect(sh(2016, 2, 18, 13, 30)).toBe(60); // 2016-03-18: US-only week, US rules then
+    expect(sh(2016, 10, 4, 13, 30)).toBe(60); // 2016-11-04: US summer time until 11-06
+    expect(sh(2005, 3, 1, 13, 30)).toBe(0);   // 2005-04-01: EU summer time but US winter time (US rules then)
+    expect(sh(2005, 3, 4, 13, 30)).toBe(60);  // 2005-04-04: US summer time from 04-03
+    expect(sh(2019, 2, 29, 12, 30)).toBe(0);  // 2019-03-29: EU rules (summer from 03-31)
+    expect(sh(2019, 3, 5, 13, 30)).toBe(60);
+    expect(Array.from(histDataToUtc(Float64Array.of(U(2024, 6, 7, 22) / 60000, U(2024, 0, 7, 22) / 60000)), (m) => iso(m * 60000))).toEqual(['2024-07-07 21:00', '2024-01-07 22:00']);
+  });
+
+  test('1d bars run 17:00 to 17:00 New York (Sunday evening = Monday, no weekend bars); 1w Sunday 17:00 to Friday 17:00', async () => {
     const forexM1 = fxFixture();
     const d = await loadBars({ source: 'forex-m1', symbol: 'EUR/USD', interval: '1d' }, undefined, { forexM1 });
-    expect(Array.from(d.t, iso)).toEqual(['2023-12-28 22:00', '2023-12-31 22:00', '2024-01-01 22:00', '2024-07-07 21:00', '2024-07-08 21:00']);
+    expect(stamps(d)).toEqual([
+      ...fxDays('2016-03-20', 5, '21:00'), // 17:00 EDT: Monday 03-21 .. Friday 03-25
+      '2023-12-28 22:00', '2023-12-31 22:00', '2024-01-01 22:00', // 17:00 EST: Friday 12-29, Monday 01-01, Tuesday 01-02
+      ...fxDays('2024-03-17', 5, '21:00'),
+      ...fxDays('2024-07-07', 5, '21:00'),
+    ]);
+    // every bar opens 17:00 New York on Sunday to Thursday, i.e. its FX day (the New York date it ends on) is Mon-Fri
+    for (const t of d.t) {
+      const ny = new Date(t + nyOffsetMin(t) * 60000);
+      expect([ny.getUTCHours(), ny.getUTCMinutes(), ny.getUTCDay() <= 4]).toEqual([17, 0, true]);
+    }
+    // OHLC of one FX day = its 1-minute bars: Tuesday 2024-07-09 = Monday 21:00 UTC (stored 22:00) .. Tuesday 20:59 UTC
+    const m = await loadBars({ source: 'forex-m1', symbol: 'EURUSD', interval: '1m', from: U(2024, 6, 8, 21), to: U(2024, 6, 9, 20, 59) }, undefined, { forexM1 });
+    expect([m.t.length, iso(m.t[0]), iso(m.t[m.t.length - 1])]).toEqual([1440, '2024-07-08 21:00', '2024-07-09 20:59']);
+    const k = stamps(d).indexOf('2024-07-08 21:00');
+    expect([d.o[k], d.h[k], d.l[k], d.c[k]]).toEqual([m.o[0], Math.max(...m.h), Math.min(...m.l), m.c[m.t.length - 1]]);
+    const raw = parseMinuteCsv(forexM1.files.get('y=2024/k=EURUSD/p0.csv.gz'));
+    expect(m.o[0]).toBe(raw.o[raw.m.indexOf(U(2024, 6, 8, 22) / 60000)]); // the stored 22:00 row is the 17:00 EDT open
+    // the day split across two year files is one bar
     const rows = parseMinuteCsv(forexM1.files.get('y=2023/k=EURUSD/p0.csv.gz'));
-    const sunday = rows.m.indexOf(Date.UTC(2023, 11, 31, 22) / 60000);
-    expect(d.o[1]).toBe(rows.o[sunday]);
-    expect(d.c[1]).toBe(parseMinuteCsv(forexM1.files.get('y=2024/k=EURUSD/p0.csv.gz')).c[1439 - 120]);
+    expect(d.o[6]).toBe(rows.o[rows.m.indexOf(U(2023, 11, 31, 22) / 60000)]);
+    expect(d.c[6]).toBe(raw.c[raw.m.indexOf(U(2024, 0, 1, 21, 59) / 60000)]);
     expect(d.assetClass).toBe('fx');
     expect(periodsPerYear(d)).toBe(260); // fx calendar: 260 weekdays
     expect(periodsPerYear(await loadBars({ source: 'forex-m1', symbol: 'EURUSD', interval: '1h' }, undefined, { forexM1 }))).toBe(260 * 24);
-    expect(d.warnings.join(' ')).toMatch(/EST without daylight saving \(UTC-5\) to UTC/);
-    const h4 = await loadForexM1({ symbol: 'eurusd=x', interval: '4h', from: Date.UTC(2024, 0, 1), to: Date.UTC(2024, 0, 1, 23, 59) }, undefined, { forexM1 });
-    expect(Array.from(h4.t, iso)).toEqual(['2024-01-01 02:00', '2024-01-01 06:00', '2024-01-01 10:00', '2024-01-01 14:00', '2024-01-01 18:00', '2024-01-01 22:00']);
+    expect(d.warnings.join(' ')).toMatch(/runs an hour ahead during summer time \(US rules through 2018, EU rules since 2019\), which the loader takes off/);
+    expect(d.warnings.join(' ')).toMatch(/Sunday evening belongs to Monday/);
+    const w = await loadBars({ source: 'forex-m1', symbol: 'EURUSD', interval: '1w' }, undefined, { forexM1 });
+    expect(stamps(w)).toEqual(['2016-03-20 21:00', '2023-12-24 22:00', '2023-12-31 22:00', '2024-03-17 21:00', '2024-07-07 21:00']);
+    const j = stamps(w).indexOf('2024-07-07 21:00'), z = stamps(d).indexOf('2024-07-11 21:00');
+    expect([w.o[j], w.c[j], w.h[j]]).toEqual([d.o[z - 4], d.c[z], Math.max(...d.h.slice(z - 4, z + 1))]);
+    expect([periodsPerYear(w), w.warnings.join(' ').includes('a week runs Sunday 17:00 to Friday 17:00 New York')]).toEqual([52, true]);
+    const h4 = await loadForexM1({ symbol: 'eurusd=x', interval: '4h', from: U(2024, 0, 1), to: U(2024, 0, 1, 23, 59) }, undefined, { forexM1 });
+    expect(stamps(h4)).toEqual(['2024-01-01 02:00', '2024-01-01 06:00', '2024-01-01 10:00', '2024-01-01 14:00', '2024-01-01 18:00', '2024-01-01 22:00']);
+    const h4s = await loadForexM1({ symbol: 'EURUSD', interval: '4h', from: U(2024, 6, 8), to: U(2024, 6, 8, 23, 59) }, undefined, { forexM1 });
+    expect(stamps(h4s)).toEqual(['2024-07-08 01:00', '2024-07-08 05:00', '2024-07-08 09:00', '2024-07-08 13:00', '2024-07-08 17:00', '2024-07-08 21:00']);
     expect(forexKey(' gbp-jpy ')).toBe('GBPJPY');
     expect((await searchForexM1(forexM1, 'eur'))[0]).toMatchObject({ symbol: 'EURUSD', source: 'forex-m1' });
+    expect(SOURCES['forex-m1'].intervals).toContain('1w');
   });
 });
 

@@ -90,6 +90,7 @@ swaps it in and resets the ACLs (`icacls /reset /T`) so the engine account reads
 ```
 powershell -ExecutionPolicy Bypass -File E:\backtest-beast\app\bb-engine\bulk\convert-minute.ps1   # [-Years 2024,2025] [-Restart] [-NoSwap]
 powershell -ExecutionPolicy Bypass -File E:\backtest-beast\app\bb-engine\bulk\rebuild-minute-daily.ps1   # daily files only (16:00 bar), detached
+powershell -ExecutionPolicy Bypass -File E:\backtest-beast\app\bb-engine\bulk\rebuild-minute-daily.ps1 -EarlyCloses -Threads 4   # daily files: NYSE early closes, detached
 powershell -ExecutionPolicy Bypass -File E:\backtest-beast\app\bb-engine\bulk\convert-forex.ps1
 powershell -ExecutionPolicy Bypass -File E:\backtest-beast\app\bb-engine\bulk\convert-vx.ps1
 deno run --allow-read=E:\backtest-beast,E:\bbtmp --allow-write=E:\bbtmp\verify-cache --allow-net E:\backtest-beast\app\bb-engine\bulk\verify-minute.js
@@ -105,7 +106,7 @@ skipped on a re-run (`done-YYYY` markers next to the build database `build.duckd
 | `manifest.json` | counts, first/last bar, rows, duplicate minutes, build seconds, bytes |
 | `index.json` | `[{ k, s, first_m, last_m, n, files: [[y, n, first_m, last_m], ...] }]` one row per symbol: its year files |
 | `y=<YYYY>\k=<key>\p0.csv.gz` | `m,o,h,l,c,v`: m = minutes since 1970-01-01 UTC = the bar's OPEN time; one gzip CSV per symbol and year |
-| `daily\k=<key>\p0.csv.gz` (stocks) | `d,o,h,l,c,v,n,eo,eh,el,ec,ev,en`: d = New York date (days since 1970); `o..n` regular session (bars opening 09:30-16:00 incl. the 16:00 closing-auction bar, n of 391; manifest `dailyRegular: '09:30-16:00'`), `eo..en` every bar of the date (04:00-20:00) |
+| `daily\k=<key>\p0.csv.gz` (stocks) | `d,o,h,l,c,v,n,eo,eh,el,ec,ev,en`: d = New York date (days since 1970); `o..n` regular session (bars opening 09:30-16:00 incl. the 16:00 closing-auction bar, n of 391; manifest `dailyRegular: '09:30-16:00'`; on the NYSE early-close days of `nyse-early-closes.sql` 09:30 to the early close incl. its auction bar, 211 at 13:00; manifest `dailyEarlyCloses: 'NYSE 1992-2027'`), `eo..en` every bar of the date (04:00-20:00) |
 | `splits.json` (stocks) | `[{ k, d, f, r }]` split-like overnight jumps (previous close / open within 5% of a split ratio, previous close / close within 15%) |
 
 - Stock year = the New York year of the input file (a New York date never spans two files); forex year = UTC year (a
@@ -116,7 +117,13 @@ skipped on a re-run (`done-YYYY` markers next to the build database `build.duckd
   `BRK-B` for `BRK.B`.
 - Prices: o/h/l/c as in the input (high/low widened to include open and close), volume rounded to whole shares.
   Rows with a non-positive price are dropped. Duplicate minutes (a handful) stay in the files; the reader keeps the last.
-- HistData times are EST WITHOUT daylight saving all year (fixed UTC-5): `forex.sql` adds exactly 5 hours. Volume is 0.
+- HistData documents its times as EST WITHOUT daylight saving (fixed UTC-5) and `forex-pair.sql` adds exactly 5 hours,
+  but the clock is one hour ahead during summer time: US rules through 2018, EU rules (last Sunday of March to last
+  Sunday of October) since 2019. Measured 2026-12-09 on EURUSD, GBPUSD, USDJPY, XAUUSD, SPXUSD, WTIUSD 2000-2026: in
+  summer the 08:30 New York releases sit at stored 13:30 (true 12:30 UTC), the 10:00 ones at 15:00, WTI's 10:30
+  inventories at 15:30, SPXUSD's 09:30 cash open at 14:30, and the FX week runs stored Sunday 22:00 to Friday 21:59
+  (true 21:00 to 20:59); in the US-only weeks since 2019 (March, late October) everything sits at its true UTC time.
+  The store keeps HistData's clock + 5 h; the loader subtracts the hour (`forex-m1.js` `histDataToUtc`). Volume is 0.
 - One file per partition is checked (`minute-check.sql`, `forex.sql`): every year file the build recorded exists once,
   every ticker has its daily file, AAPL / LEH / SPY and EURUSD / XAUUSD are present.
 
@@ -127,14 +134,19 @@ skipped on a re-run (`done-YYYY` markers next to the build database `build.duckd
    the warning names the loaded window and says to set From/To in the Market section. No From = the newest 1,000,000.
 2. **Aggregation on BB**: stocks 5m/15m/30m/1h in buckets aligned to 09:30 New York (1h: 09:30, 10:30 ... 15:30, the
    last one half an hour); `1d` from the daily file, stamped at the session open of that date. Forex buckets aligned to
-   17:00 New York (4h: 17:00, 21:00, 01:00 ...; 1d = 17:00 to 17:00, stamped at its open). New York time by the US
+   17:00 New York on the corrected UTC times (4h: 17:00, 21:00, 01:00 ...; 1d = 17:00 to 17:00, stamped at its open, so
+   Sunday evening belongs to Monday and there are no weekend bars; 1w = Sunday 17:00 to Friday 17:00). New York time by the US
    rules (2007+: second Sunday of March to first Sunday of November; 1987-2006: first Sunday of April to last Sunday of
    October), checked against Intl in the tests.
 3. **Session** (stocks): `regular` (default) keeps bars opening 09:30-16:00 New York (New York time, DST-aware) and
    folds the 16:00 bar, which holds the closing auction, into the session's last bar at every interval (1m: the 15:59
    bar; 390 bars a day). Its close is the last trade of 16:00:00-16:00:59: within cents of the official close, not
    always equal (a 1-minute OHLC bar cannot single out the auction print; LEH 2008-09-12 3.71 vs 3.65, AAPL
-   2024-01-02 185.60 vs 185.64; the old 15:59 closes were 3.78 and 185.525). Against the official closes of the
+   2024-01-02 185.60 vs 185.64; the old 15:59 closes were 3.78 and 185.525). On the NYSE early-close days
+   (`src/backtest-beast/data/nyse-calendar.js` = `nyse-early-closes.sql`, 81 dates 1992-2027, mostly 13:00) the regular
+   session ends with the close bar, which holds the auction and is folded the same way; bars after it are after-hours.
+   Daily files without manifest `dailyEarlyCloses` counted 13:00-16:00 as regular there: `rebuild-minute-daily.ps1 -EarlyCloses`
+   (`minute-daily-early.sql`) redoes only those days from the parquet months that hold one. Against the official closes of the
    2011-2026 set (23.3 M ticker-days) the daily close is within half a cent on 73.0% of days (15:59 close: 39.7%),
    median error 0 bp (3.6 bp). `extended` keeps 04:00-20:00 as is.
    Stores built before 2026-12-09 get the 16:00 bar into their daily files with `rebuild-minute-daily.ps1`

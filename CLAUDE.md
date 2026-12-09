@@ -137,3 +137,10 @@ Grinding through the 10-course IBM AI Developer cert on Coursera. Goal is to fin
   MB/s, BB's ssh nearly unresponsive meanwhile); DuckDB PARTITION_BY COPY with preserve_insertion_order=false wrote
   ~700 files/min vs ~3,000 with true. Refresh every active VX_<expiry>.csv together: one file a day newer than the rest
   fails vx.sql's front-month check. DoltHub post-no-preference/stocks read API (no account) caps 1,000 rows per query.
+- BB data fixes 2026-12-09 (2) GOTCHAS: HistData's "EST without DST" clock is an hour AHEAD in summer time (US rules through
+  2018, EU rules since 2019; proof: 08:30 NY releases at stored 13:30 UTC in summer). The store keeps clock + 5 h,
+  forex-m1.js histDataToUtc fixes it at load; without it every summer Friday left a 1-hour stub daily bar (EURUSD 2024:
+  291 bars -> 261). NYSE early closes (13:00) live in data/nyse-calendar.js = bb-engine/bulk/nyse-early-closes.sql
+  (a test keeps them equal); pandas_market_calendars misses 1999-12-31 (13:00, Y2K). The 13:00 bar holds the auction
+  (its OPEN is often the official close, its close a later print). Restarting the engine task: wait until the old
+  deno has exited (bb.log is still locked for a few seconds); a Start right after Stop ends with LastTaskResult 1.

@@ -333,7 +333,17 @@ Trades record `entryOrder: 'market'|'limit'|'stop'`.
   BBBY), intervals `1m, 5m, 15m, 30m, 1h` (aggregated on BB from the 1-minute bars, buckets aligned to 09:30 New York)
   and `1d` (the store's daily file: one row per New York date). `session: 'regular'` (default; bars opening 09:30-16:00
   New York: the 16:00 bar, which holds the closing auction, is folded into the session's last bar at every interval,
-  so 390 bars a day at 1m and the last close is the 16:00 bar's close) or `'extended'` (04:00-20:00, every bar as is). The store is UNADJUSTED: splits are applied only when Yahoo (live
+  so 390 bars a day at 1m and the last close is the 16:00 bar's close) or `'extended'` (04:00-20:00, every bar as is).
+  NYSE early closes (2026-12-09, `data/nyse-calendar.js`, 81 dates 1992-2027: the day after Thanksgiving, Christmas Eve
+  Mon-Thu, the day before Independence Day by the NYSE rules, 1997-12-26, 2003-12-26, 1999-12-31 at 13:00; 1992's two
+  at 14:00; the unscheduled 1994-02-11 14:30, 1996-01-08 14:00, 1997-10-27 15:30): that day the regular session ends
+  with the close bar (13:00), which holds the closing auction and is folded like the 16:00 bar (210 one-minute bars);
+  the bars after it are after-hours. The daily files follow it (manifest `dailyEarlyCloses: 'NYSE 1992-2027'`, rebuilt
+  by `rebuild-minute-daily.ps1 -EarlyCloses`; older daily files get a warning). Full-day holidays need no calendar
+  (the store has no bars then). Checked against the store's own volume: every date is a short day at exactly its close.
+  Daily close vs Yahoo after the rebuild (old after-hours close in brackets): AAPL 2023-11-24 189.90 vs 189.97 (189.99),
+  2024-07-03 221.41 vs 221.55 (221.00), 2024-12-24 258.20 vs 258.20; SPY 455.35 / 551.42 / 600.96 vs 455.30 / 551.46 /
+  601.30 (the 13:00 bar's close is its last trade, as at 16:00; its open was 189.97 on 2023-11-24). The store is UNADJUSTED: splits are applied only when Yahoo (live
   tickers), the bulk S&P 500 set (its closes or its split list `sp500-splits.json`, for dead members) or DoltHub's split
   table (`cache\bulk\splits-dolthub.json`, every US ticker 2014 on, dead ones too) confirms a split-like overnight
   jump; never dividends (`adjusted: false`, `splitsApplied`). Daily and regular-session closes are the 16:00 bar's last
@@ -341,10 +351,17 @@ Trades record `entryOrder: 'market'|'limit'|'stop'`.
   cannot single out the auction print, so the close is within cents of the official close, not always equal to it
   (LEH 2008-09-12: 3.71 vs official 3.65; AAPL 2024-01-02: 185.60 vs 185.64). Bars gain `session, delisted, lastDate,
   splitsApplied, window`.
-- Source `forex-m1` (`data/forex-m1.js`): 66 HistData instruments (FX, XAU/XAG, WTI/Brent and index CFDs), 2000-2026,
-  HistData's EST-without-DST (UTC-5) times converted to UTC by the converter. Intervals `1m, 5m, 15m, 30m, 1h, 4h, 1d`,
-  aligned to 17:00 New York (the FX day; a 1d bar's time is its open, the evening before). `assetClass: 'fx'` for every
-  instrument (they trade on the 24-hour FX clock), `kind` says fx / metal / index CFD / commodity CFD. Volume is 0.
+- Source `forex-m1` (`data/forex-m1.js`): 66 HistData instruments (FX, XAU/XAG, WTI/Brent and index CFDs), 2000-2026.
+  Times are UTC. HistData documents "EST without daylight saving" and the converter stores that clock + 5 h, but the
+  clock is one hour ahead during summer time (measured 2026-12-09 on six instruments 2000-2026: the 08:30 New York
+  releases sit at 13:30 instead of 12:30 UTC, the FX week starts Sunday 22:00 instead of 21:00 UTC): US summer time
+  through 2018, EU summer time (last Sunday of March to last Sunday of October) since 2019. The loader takes that hour
+  off (`histDataToUtc`), so 1-minute bars are true UTC and the FX week runs Sunday 17:00 to Friday 17:00 New York.
+  Intervals `1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w`, aligned to 17:00 New York, DST-aware (the industry FX day: 17:00 to
+  17:00, Sunday evening belongs to Monday, no weekend bars; a 1d bar's time is its open, the evening before; 1w =
+  Sunday 17:00 to Friday 17:00). EURUSD 2024: 261 daily bars (was 291 with 30 one-hour Friday-evening stubs).
+  `assetClass: 'fx'` for every instrument (they trade on the 24-hour FX clock), `kind` says fx / metal / index CFD /
+  commodity CFD. Volume is 0.
 - Range loading (both minute sources, `SOURCES[x].rangeLoad`): the loader reads only the year files that overlap
   `[from, to]`, plus older ones for `warmupBars` bars before `from` (the app sends From/To of the Market section and
   2,000 warm-up bars; From/To are part of the data key). At most 1,000,000 bars: more are cut from the OLD side with a

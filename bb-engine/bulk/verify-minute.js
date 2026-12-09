@@ -83,7 +83,7 @@ for (const s of ['TWTR', 'SIVB', 'BBBY', 'ENE']) {
 await time('EURUSD_2023_03_01_13UTC', async () => {
   const b = await loadBars({ source: 'forex-m1', symbol: 'EURUSD', interval: '1m', from: Date.UTC(2023, 2, 1, 13), to: Date.UTC(2023, 2, 1, 13, 59) }, undefined, deps);
   const h = await loadBars({ source: 'forex-m1', symbol: 'EURUSD', interval: '1h', from: Date.UTC(2023, 2, 1, 13), to: Date.UTC(2023, 2, 1, 13) }, undefined, deps);
-  // raw HistData: 13:00 UTC = 08:00 EST (fixed UTC-5)
+  // raw HistData: 13:00 UTC = 08:00 EST (winter: HistData's clock has no summer-time hour to remove)
   const text = await readFile(join(histdata, 'EURUSD', 'DAT_ASCII_EURUSD_M1_2023.csv'), 'utf8');
   const raw = text.split('\n').filter((l) => l.startsWith('20230301 08')).map((l) => l.trim().split(';'));
   const first = raw[0], last = raw[raw.length - 1];
