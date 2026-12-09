@@ -8,6 +8,7 @@
 //   splits.json        [{ s, d, f, r, conf }] split-like jumps found in the UNADJUSTED 2011-2026 set (candidates)
 //   membership.json    [{ s, start, end }] S&P 500 membership intervals, end exclusive (null = member today)
 //   futures.json       [{ i, description, pointsize, currency, assetClass, region, first, last, n }]
+//   sp500-splits.json  [{ s, d, f }] the S&P set's split events (f = 2 for 2:1); optional (stores built before 2026-12-09 lack it)
 //   eq/k=<k>/p0.csv    d,o,h,l,c,v[,a]  d = days since 1970-01-01; empty o/h/l = close-only bar; a = total-return close
 //   fut/k=fut_<i>/p0.csv  d,adj,price,contract,fwd,fwdc
 
@@ -58,8 +59,8 @@ export function openBulk(bulk) {
 }
 
 async function buildIndex(bulk) {
-  const [manifestText, eqText, splitText, memText, futText] = await Promise.all(
-    ['manifest.json', 'equities.json', 'splits.json', 'membership.json', 'futures.json'].map((f) => bulk.readText(f).catch((e) => {
+  const [manifestText, eqText, splitText, memText, futText, spSplitText] = await Promise.all(
+    ['manifest.json', 'equities.json', 'splits.json', 'membership.json', 'futures.json', 'sp500-splits.json'].map((f) => bulk.readText(f).catch((e) => {
       if (f === 'manifest.json' || f === 'equities.json') throw new Error(`bulk store: cannot read ${f} (${e.message}); run bb-engine/bulk/convert.ps1 on BB`);
       return '[]';
     })),
@@ -81,6 +82,12 @@ async function buildIndex(bulk) {
   }
   const membership = parseJson(memText, 'membership.json').map((r) => ({ s: r.s, start: dayOf(r.start), end: r.end ? dayOf(r.end) : null }));
   const futures = new Map(parseJson(futText, 'futures.json').map((f) => [f.i, { ...f, firstDay: dayOf(f.first), lastDay: dayOf(f.last) }]));
+  const spSplits = new Map();
+  for (const r of parseJson(spSplitText, 'sp500-splits.json')) {
+    if (!(r.f > 0)) continue;
+    if (!spSplits.has(r.s)) spSplits.set(r.s, []);
+    spSplits.get(r.s).push({ day: dayOf(r.d), f: +r.f });
+  }
   // dead S&P tickers by their base symbol (XLNX -> XLNX-202202), newest last
   const byBase = new Map();
   for (const x of sp.values()) {
@@ -93,7 +100,7 @@ async function buildIndex(bulk) {
   const aliases = new Map(Object.entries(CURATED_ALIASES).filter(([, t]) => sp.has(t)));
   const aliasesOf = new Map();
   for (const [a, t] of aliases) { if (!aliasesOf.has(t)) aliasesOf.set(t, []); aliasesOf.get(t).push(a); }
-  return { bulk, manifest, ends, sp, us, cont, splits, membership, futures, byBase, aliases, aliasesOf };
+  return { bulk, manifest, ends, sp, us, cont, splits, spSplits, membership, futures, byBase, aliases, aliasesOf };
 }
 
 /**

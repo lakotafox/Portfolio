@@ -116,8 +116,10 @@ const SIZING = {
 };
 
 /** Futures symbol (Yahoo continuous XX=F, a contract month like ESZ26.CME, or the futures source). */
-export const isFutures = (state) => state.source === 'futures' || /=F$/i.test(state.symbol || '') || /^[A-Z0-9]{1,3}[FGHJKMNQUVXZ]\d{2}\.[A-Z]{3}$/i.test(state.symbol || '');
+export const isFutures = (state) => state.source === 'futures' || state.source === 'cboe-vx' || /=F$/i.test(state.symbol || '') || /^[A-Z0-9]{1,3}[FGHJKMNQUVXZ]\d{2}\.[A-Z]{3}$/i.test(state.symbol || '');
 const isPerp = (state) => state.source === 'binance-perp';
+/** The continuous VIX futures series (VX, VX1, VX2): the only cboe-vx symbols with rolls. */
+const isVxContinuous = (state) => state.source === 'cboe-vx' && /^(\/?VX[12]?|VX=F)$/i.test(String(state.symbol || '').trim());
 const ADJUST = [
   { value: 'none', label: 'None (raw stitch)' },
   { value: 'difference', label: 'Difference (back-adjust)' },
@@ -302,7 +304,11 @@ export default function SettingsPanel({
             />
           </div>
         </div>
-        <p className="text-[11px] leading-snug text-bb-faint">Empty dates use all history. Indicators warm up on bars before From.</p>
+        <p className="text-[11px] leading-snug text-bb-faint">
+          {src.rangeLoad
+            ? 'Only this window is loaded on BB, plus 2,000 warm-up bars before From, at most 1,000,000 bars. Empty From loads the newest 1,000,000 bars.'
+            : 'Empty dates use all history. Indicators warm up on bars before From.'}
+        </p>
 
         {state.source === 'yahoo' && (
           <Field label="Adjusted prices" hint="Splits and dividends applied to OHLC.">
@@ -311,7 +317,19 @@ export default function SettingsPanel({
             </div>
           </Field>
         )}
-        {futures && state.source !== 'futures' && (
+        {src.sessions && (
+          <Field label="Extended hours" hint="Add pre-market (from 04:00) and after-hours (to 20:00 New York) bars. Off: the regular session, 09:30 to 16:00.">
+            <div className="flex justify-end">
+              <Switch checked={state.session === 'extended'} onChange={(on) => onChange({ session: on ? 'extended' : 'regular' })} label="Extended hours" />
+            </div>
+          </Field>
+        )}
+        {isVxContinuous(state) && (
+          <Field label="Roll adjust" inline={false} hint="How the monthly contracts are stitched at each roll (ratio keeps percent returns real; VX contango drives difference-adjusted history below zero).">
+            <Select ariaLabel="VIX futures roll adjustment" value={['ratio', 'difference', 'none'].includes(state.adjust) ? state.adjust : 'ratio'} onChange={(adjust) => onChange({ adjust })} options={ADJUST.filter((a) => (src.adjustModes || []).includes(a.value))} />
+          </Field>
+        )}
+        {futures && state.source === 'yahoo' && (
           <p className="flex items-start gap-1.5 text-[11px] leading-snug text-bb-text-2">
             <span className="shrink-0 rounded-[3px] bg-bb-warn/15 px-1 py-px text-[9px] font-semibold uppercase tracking-[0.08em] text-bb-warn">Unadjusted</span>
             <span>Yahoo's {state.symbol} is a raw front-month stitch: every roll is a price jump. Pick the Futures source for roll-adjusted data.</span>

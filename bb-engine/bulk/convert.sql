@@ -102,6 +102,10 @@ COPY (
 ) TO 'cache/bulk.tmp/equities.json' (FORMAT json, ARRAY true);
 
 COPY (SELECT s, d, f, r, conf FROM ucand ORDER BY s, d) TO 'cache/bulk.tmp/splits.json' (FORMAT json, ARRAY true);
+-- the S&P set's own split events (its CRSP-era closes for dead names are NOT split-adjusted, so the minute store confirms
+-- splits of dead S&P members against this list: LEH 2000-10-23 and 2006-05-01, ENE 1993 and 1999 ...)
+COPY (SELECT s, d, round(split, 6) AS f FROM sp WHERE split NOT IN (0, 1) AND split > 0 ORDER BY s, d)
+  TO 'cache/bulk.tmp/sp500-splits.json' (FORMAT json, ARRAY true);
 
 COPY (SELECT ticker AS s, start::DATE AS start, "end"::DATE AS "end" FROM read_parquet('bulk/sp500-membership-intervals.parquet') ORDER BY ticker, start)
   TO 'cache/bulk.tmp/membership.json' (FORMAT json, ARRAY true);

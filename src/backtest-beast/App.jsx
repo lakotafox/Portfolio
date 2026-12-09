@@ -10,7 +10,7 @@
 //   trade=<id>   (with autorun, trades tab) scroll the price chart to that trade
 //   When the autorun sequence has finished, <html data-bb-autorun="done"> is set (for headless screenshots).
 //   mode=portfolio  uni=<universe id> | u=SPY,TLT,binance:BTCUSDT  al=i (intersection)  uint=1w  pit=sp500   (v2, section 12)
-//   adj2=none|difference|ratio (futures source roll adjust)   log=1 (log price axis)   connect=1 (open the BB PIN dialog)
+//   adj2=none|difference|ratio (futures / cboe-vx roll adjust)   sess=ext (minute source: extended hours)   log=1 (log price axis)   connect=1 (open the BB PIN dialog)
 //   dev builds only: mock=portfolio (synthetic panel), mockbb=wrong (fake BB that refuses the PIN)
 // The market / strategy / params part of the hash follows the settings, so the address bar is always a shareable run.
 //
@@ -49,7 +49,7 @@ import { BBError, connectBB, reconnectBB, savedSession, whereBB } from './remote
 import { date, num } from './ui/format.js';
 import { tradesToCsv } from './ui/trades-logic.js';
 import {
-  DEFAULT_SETTINGS, barsKey, download, equityCsv, jsonReport, loadStoredSettings, numericParams, presetOverlays, readUrlState,
+  DEFAULT_SETTINGS, RANGE_LOAD_SOURCES, RANGE_WARMUP_BARS, barsKey, download, sourceAdjust, equityCsv, jsonReport, loadStoredSettings, numericParams, presetOverlays, readUrlState,
   storeSettings, textSummary, toConfig, toHash,
 } from './ui/app-util.js';
 import { SOURCES, POPULAR, loadBars, searchSymbols } from './data/index.js';
@@ -248,9 +248,13 @@ export default function App() {
     setProgress(null);
     const r = s.source === 'csv' ? null : remote(); // a CSV file is always read here, then sent to BB with the job
     setStatus(`Loading ${s.source === 'csv' ? s.file?.name : s.symbol}${r ? ' on BB' : ''}…`);
+    const adjust = sourceAdjust(s);
     const q = {
       source: s.source, symbol: s.symbol, interval: s.source === 'csv' ? undefined : s.interval, adjusted: s.adjusted !== false, file: s.file,
-      ...(s.source === 'futures' ? { adjust: s.adjust || 'difference' } : {}),
+      ...(adjust ? { adjust } : {}),
+      // BB minute stores: only the From-To window is loaded (plus warm-up bars), at most 1,000,000 bars (CONTRACT 18)
+      ...(RANGE_LOAD_SOURCES.has(s.source) ? { from: s.from ?? null, to: s.to ?? null, warmupBars: RANGE_WARMUP_BARS } : {}),
+      ...(s.source === 'minute' ? { session: s.session === 'extended' ? 'extended' : 'regular' } : {}),
     };
     const onP = (f, text) => { setProgress(Number.isFinite(f) ? f : null); if (text) setStatus(text); };
     const bars = r ? await r.loadBars(q, onP) : await loadBars(q, onP);
@@ -607,7 +611,7 @@ export default function App() {
   );
   // futures roll adjustment (section 14): where the price history is NOT roll-adjusted
   const unadjusted = useMemo(() => {
-    if (!bars || isPf || bars.assetClass !== 'future') return null;
+    if (!bars || isPf || bars.assetClass !== 'future' || bars.contract) return null; // a single contract has no rolls
     const kind = bars.adjusted;
     if (kind === 'difference' || kind === 'ratio') {
       const from = bars.adjustedFrom;

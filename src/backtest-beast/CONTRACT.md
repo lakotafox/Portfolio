@@ -317,3 +317,35 @@ Trades record `entryOrder: 'market'|'limit'|'stop'`.
   bulk tickers (dead ones flagged) and Carver instruments.
 - Point-in-time S&P 500 panels with interval 1d on BB use the bulk membership intervals and bulk prices (members are the store's own
   tickers, e.g. `LEHMQ-201203`); `coverage.membershipSource` says so. In the browser they keep using fja05680 + Yahoo (section 15).
+
+## 18. Minute stores on BB: US stocks 1-minute, HistData forex, Cboe VIX futures (2026-12-08)
+- Converters (`bb-engine/bulk/convert-minute.ps1` + `minute-year.sql` / `minute-final.sql` / `minute-check.sql`,
+  `convert-forex.ps1` + `forex.sql`, `convert-vx.ps1` + `vx.sql`; DuckDB CLI as in section 17) build `cache\minute`,
+  `cache\forex-m1` and `cache\vx` from `bulk\minute`, `bulk\forex-m1`, `bulk\cboe-vx`. Format: `bb-engine/bulk/README.md`.
+  Minute and forex stores share one layout: `y=<YYYY>\k=<key>\p0.csv.gz` (`m,o,h,l,c,v`, m = minutes since 1970 UTC =
+  bar OPEN time) plus `index.json` (per symbol its year files with counts and first/last minute) and `manifest.json`.
+  The data service hands them to the loaders as `deps.minute`, `deps.forexM1`, `deps.vx` (`readText`, .gz decompressed).
+- Source `minute` (`data/minute.js`): US stocks and ETFs 1992-01 to 2026-01 incl. dead tickers (LEH, ENE, TWTR, SIVB,
+  BBBY), intervals `1m, 5m, 15m, 30m, 1h` (aggregated on BB from the 1-minute bars, buckets aligned to 09:30 New York)
+  and `1d` (the store's daily file: one row per New York date). `session: 'regular'` (default; bars opening 09:30-15:59
+  New York, 390 a day) or `'extended'` (04:00-20:00). The store is UNADJUSTED: splits are applied only when Yahoo (live
+  tickers) or the bulk S&P 500 set (its closes or its split list `sp500-splits.json`, for dead members) confirms a
+  split-like overnight jump; never dividends (`adjusted: false`, `splitsApplied`). Daily and regular-session closes are
+  the 15:59 bar's last trade, not the official closing auction (which prints in the 16:00 bar). Bars gain `session,
+  delisted, lastDate, splitsApplied, window`.
+- Source `forex-m1` (`data/forex-m1.js`): 66 HistData instruments (FX, XAU/XAG, WTI/Brent and index CFDs), 2000-2026,
+  HistData's EST-without-DST (UTC-5) times converted to UTC by the converter. Intervals `1m, 5m, 15m, 30m, 1h, 4h, 1d`,
+  aligned to 17:00 New York (the FX day; a 1d bar's time is its open, the evening before). `assetClass: 'fx'` for every
+  instrument (they trade on the 24-hour FX clock), `kind` says fx / metal / index CFD / commodity CFD. Volume is 0.
+- Range loading (both minute sources, `SOURCES[x].rangeLoad`): the loader reads only the year files that overlap
+  `[from, to]`, plus older ones for `warmupBars` bars before `from` (the app sends From/To of the Market section and
+  2,000 warm-up bars; From/To are part of the data key). At most 1,000,000 bars: more are cut from the OLD side with a
+  warning naming the loaded window and telling the user to set From/To. Empty From = the newest 1,000,000 bars.
+- Source `cboe-vx` (`data/cboe-vx.js`, daily): `VX` (= `VX1`) continuous front month, `VX2` second month, `VXF24` a
+  standard monthly, `VX-2024-01-10` any contract incl. weeklies. Close = Cboe settlement. Front = nearest standard
+  monthly expiring after the date, rolled at the close of the day before its final settlement date (`rollDays` N: N
+  trading days before). `adjust: 'ratio'` (default) | `'difference'` | `'none'`; bars gain `rolls [{ time, from, to,
+  gap, gapPct, measuredOn }]`, `contractSegments`, `contracts`, `multiplier: 1000`; a single contract has `contract`.
+  Standard monthlies missing from the downloads (holiday-shifted Tuesday expiries) are listed in the store manifest and
+  named in warnings when the window covers them.
+- All three are BB only (`bbOnly`, hidden in the browser demo); `searchSymbols` on BB lists their symbols.

@@ -53,6 +53,7 @@ export function readUrlState(loc = typeof location !== 'undefined' ? location : 
   if (get('code')) { try { s.code = b64d(get('code')); s.strategyId = 'custom'; } catch { /* ignore */ } }
   if (get('mode') === 'portfolio' || get('mode') === 'single') s.mode = get('mode');
   if (get('adj2')) s.adjust = ['none', 'difference', 'ratio'].includes(get('adj2')) ? get('adj2') : 'none';
+  if (get('sess') === 'ext') s.session = 'extended';
   if (get('uni') || get('u') != null) {
     // uni=<preset id> (resolved by App), u=SPY,TLT,binance:BTCUSDT (members), al=i (intersection), uint=1w
     const iv = get('uint') || '1d';
@@ -95,7 +96,10 @@ export function toHash(s, tab) {
       if (iv && iv !== '1d') h.set('uint', iv);
       if (u.pointInTime) h.set('pit', u.pointInTime);
     }
-  } else if (s.source === 'futures' && s.adjust) h.set('adj2', s.adjust);
+  } else {
+    if ((s.source === 'futures' || s.source === 'cboe-vx') && s.adjust) h.set('adj2', s.adjust);
+    if (s.source === 'minute' && s.session === 'extended') h.set('sess', 'ext');
+  }
   if (tab && tab !== 'overview') h.set('tab', tab);
   return h.toString().replace(/%3A/g, ':').replace(/%2C/g, ',');
 }
@@ -126,9 +130,21 @@ export function toConfig(s) {
 }
 
 /** Cache key for loaded bars. */
+/** Sources that load only the From-To window (BB minute stores, CONTRACT 18): the window is part of the data key. */
+export const RANGE_LOAD_SOURCES = new Set(['minute', 'forex-m1']);
+/** Warm-up bars loaded before From for those sources (indicators need history before the first traded bar). */
+export const RANGE_WARMUP_BARS = 2000;
+/** Roll adjustment sent to the loader: 'futures' (default difference) and the continuous VIX futures (default ratio). */
+export function sourceAdjust(s) {
+  if (s.source === 'futures') return s.adjust || 'difference';
+  if (s.source === 'cboe-vx') return ['ratio', 'difference', 'none'].includes(s.adjust) ? s.adjust : 'ratio';
+  return null;
+}
+
 export function barsKey(s) {
   if (s.source === 'csv') return `csv|${s.file ? `${s.file.name}|${s.file.size}|${s.file.lastModified}` : 'none'}`;
-  return `${s.source}|${s.symbol}|${s.interval}|${s.source === 'yahoo' ? s.adjusted !== false : ''}|${s.source === 'futures' ? s.adjust || 'difference' : ''}`;
+  const range = RANGE_LOAD_SOURCES.has(s.source) ? `|${s.from ?? ''}|${s.to ?? ''}|${s.source === 'minute' ? (s.session === 'extended' ? 'extended' : 'regular') : ''}` : '';
+  return `${s.source}|${s.symbol}|${s.interval}|${s.source === 'yahoo' ? s.adjusted !== false : ''}|${sourceAdjust(s) ?? ''}${range}`;
 }
 
 /** Numeric params of a schema: [{ key, label, def, min, max, step }]. */

@@ -125,3 +125,9 @@ Grinding through the 10-course IBM AI Developer cert on Coursera. Goal is to fin
   Invalid string length" and the UI hung at 100%. Results now go as binary frames (remote/wire.js, ?wire=2), are bounded
   (engine/result-bounds.js), and big universes stay on BB (loadPanel { summary: true } + panelRef). In bb.log a job with
   no "started" line is a loadBars/loadPanel, not a compute job. `bb-engine/big-result-check.js` measures reply sizes on BB.
+- BB minute stores (2026-12-08, CONTRACT section 18): sources `minute` (US stocks 1-minute 1992-2026), `forex-m1` (HistData),
+  `cboe-vx` read cache\minute / forex-m1 / vx, built by bb-engine/bulk/convert-*.ps1 (DuckDB). GOTCHAS: a process started from an
+  ssh session dies with it on Windows, so long converters run via `Invoke-CimMethod Win32_Process Create`; the minute store has
+  ~400k files, so never walk it periodically (cacheBytes reads store manifests); the minute parquet is UNADJUSTED (splits applied
+  only when Yahoo / the S&P set confirms them); the Cboe VX downloads lack the holiday-shifted Tuesday monthlies (2014-03,
+  2019-03, 2022-03, 2024-06, 2025-03, 2026-05).

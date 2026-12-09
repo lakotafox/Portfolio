@@ -31,6 +31,8 @@ BB opens no inbound port. The firewall is not touched.
 | `set-pin.js` | `deno run --allow-read --allow-write set-pin.js 1234 [--root=DIR]` writes `config/pin.json` |
 | `install.ps1` | one-time Windows install (below) |
 | `bulk/convert.ps1`, `bulk/convert.sql` | builds the bulk store `cache\bulk` (dead US stocks, S&P 500 since 1968, Carver futures) with DuckDB: see `bulk/README.md` |
+| `bulk/convert-minute.ps1`, `convert-forex.ps1`, `convert-vx.ps1` (+ `.sql`) | build `cache\minute` (US stocks 1-minute 1992-2026), `cache\forex-m1` (HistData), `cache\vx` (Cboe VIX futures): see `bulk/README.md` |
+| `bulk/verify.js`, `bulk/verify-minute.js` | spot checks of the stores through the real loaders, no server or PIN |
 | `smoke.js` | end-to-end check against a running server with the website's client |
 | `*.test.js` | `bun test bb-engine` (pure logic: auth limits, token expiry, splitting, cloudflared parsing, bb.mjs, codecs) |
 
@@ -43,7 +45,8 @@ The engine imports the SAME modules as the website (`src/backtest-beast/engine`,
 - `bin\` `deno.exe`, `cloudflared.exe`, `duckdb.exe` (bulk store converter only)
 - `bulk\` the raw bulk datasets (inputs of `bulk/convert.ps1`)
 - `config\` `pin.json`, `runner.key`, optional `tiingo.key` and `bb.json` (readable only by bbengine, Administrators, SYSTEM)
-- `cache\` market data, one file per `source|symbol|interval` (`cache\idb\...` for the shared loaders, `cache\yahoo\...`)
+- `cache\` market data, one file per `source|symbol|interval` (`cache\idb\...` for the shared loaders, `cache\yahoo\...`), and the
+  read-only stores `cache\bulk`, `cache\minute`, `cache\forex-m1`, `cache\vx` (built by `bulk\*.ps1`)
 - `logs\bb.log` server output (the boot task appends to it)
 - `deno-dir\` Deno's module cache
 
@@ -120,6 +123,10 @@ The website's loaders run in the server's main thread with two adapters and no c
 - Bulk store: if `cache\bulk\manifest.json` exists (built by `bulk/convert.ps1`), the folder is passed to the loaders as
   `deps.bulk` (sources `bulk` and `futures-carver`, S&P 500 point-in-time panels, bulk tickers in search). It is opened at
   start: restart the engine after a rebuild. `/status` reports `bulk: true|false`.
+- Minute stores (CONTRACT section 18): `cache\minute`, `cache\forex-m1`, `cache\vx`, when built, become `deps.minute`,
+  `deps.forexM1`, `deps.vx` (sources `minute`, `forex-m1`, `cboe-vx`; `*.gz` files are decompressed by the data service).
+  `/status` reports `minute`, `forexM1`, `vx`. The cache size in `/status` takes the stores' sizes from their manifests
+  (the minute store has ~400,000 files and is never walked every minute).
 
 ## Install on BB (once, by the lead over ssh)
 

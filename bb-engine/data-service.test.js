@@ -2,7 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createDataService, mergeTail, parseChart, YAHOO_UA, openBulkDir } from './data-service.js';
+import { createDataService, mergeTail, parseChart, YAHOO_UA, openBulkDir, openStoreDir } from './data-service.js';
+import { gzipSync } from 'node:zlib';
 import { mkdir, writeFile } from 'node:fs/promises';
 
 const DAY = 86400;
@@ -114,6 +115,32 @@ describe('bulk store folder', () => {
       const svc = await createDataService({ cacheDir: dir, configDir: join(dir, 'config'), install: false, fetch: async () => { throw new Error('offline'); } });
       expect(svc.bulk).toBe(true);
       expect(typeof svc.deps().bulk.readText).toBe('function');
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('minute, forex and VX store folders (CONTRACT 18)', () => {
+  test('*.gz files are decompressed (also multi-member gzip), paths stay inside, the loaders get deps.minute / forexM1 / vx', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'bb-minute-'));
+    try {
+      expect(await openStoreDir(join(dir, 'minute'), 'minute')).toBeNull();
+      const k = join(dir, 'minute', 'y=2024', 'k=AAPL');
+      await mkdir(k, { recursive: true });
+      await writeFile(join(dir, 'minute', 'manifest.json'), '\uFEFF{\r\n    "version":  1,\r\n    "bytes":  123\r\n}\r\n'); // as PowerShell writes it
+      await writeFile(join(k, 'p0.csv.gz'), Buffer.concat([gzipSync('m,o,h,l,c,v\n'), gzipSync('1,2,3,1,2,10\n')]));
+      const st = await openStoreDir(join(dir, 'minute'), 'minute');
+      expect(await st.readText('y=2024/k=AAPL/p0.csv.gz')).toBe('m,o,h,l,c,v\n1,2,3,1,2,10\n');
+      expect(await st.readText('manifest.json')).toMatch(/version/);
+      for (const bad of ['../x', 'y=2024/../../x', 'C:\\x', '']) await expect(st.readText(bad)).rejects.toThrow(/bad minute path/);
+      await mkdir(join(dir, 'vx'), { recursive: true });
+      await writeFile(join(dir, 'vx', 'manifest.json'), '{}');
+      const svc = await createDataService({ cacheDir: dir, configDir: join(dir, 'config'), install: false, fetch: async () => { throw new Error('offline'); } });
+      expect([svc.minute, svc.forexM1, svc.vx]).toEqual([true, false, true]);
+      const deps = svc.deps();
+      expect(typeof deps.minute.readText).toBe('function');
+      expect(deps.forexM1).toBeUndefined();
+      // the big stores are measured from their manifests, never walked every minute
+      expect(await svc.cacheBytes()).toBe(123 + 2);
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 });

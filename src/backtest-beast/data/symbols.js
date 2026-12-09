@@ -47,6 +47,25 @@ export const SOURCES = {
     adjustModes: ['difference', 'none'],
     assetClasses: ['future'], example: 'SP500',
   },
+  minute: {
+    label: 'US stocks 1-minute 1992+ (BB)', bbOnly: true, rangeLoad: true, sessions: true,
+    intervals: ['1m', '5m', '15m', '30m', '1h', '1d'],
+    history: 'BB only. US stocks and ETFs in 1-minute bars, 1992-01 to 2026-01, dead companies too (LEH, ENE, TWTR, SIVB, BBBY); 5m-1h aggregated on BB from the 1-minute bars, 1d from the regular session. Only the From-To window is loaded (plus 2,000 warm-up bars), at most 1,000,000 bars: empty From = the newest 1,000,000 bars. Split-adjusted where Yahoo or the S&P 500 set confirms a split, never dividend-adjusted.',
+    assetClasses: ['equity', 'etf'], example: 'AAPL',
+  },
+  'forex-m1': {
+    label: 'Forex 1-minute 2000+ (HistData, BB)', bbOnly: true, rangeLoad: true,
+    intervals: ['1m', '5m', '15m', '30m', '1h', '4h', '1d'],
+    history: 'BB only. HistData.com 1-minute bars for 66 FX pairs, gold, silver, oil and index CFDs, 2000 to 2026-11 (EST without daylight saving converted to UTC); 4h and 1d aligned to 17:00 New York. Only the From-To window is loaded (plus 2,000 warm-up bars), at most 1,000,000 bars: empty From = the newest 1,000,000 bars.',
+    assetClasses: ['fx'], example: 'EURUSD',
+  },
+  'cboe-vx': {
+    label: 'VIX futures 2013+ (Cboe, BB)', bbOnly: true,
+    intervals: ['1d'],
+    history: 'BB only. Cboe VIX futures daily settlements 2013 to today: VX = continuous front month (rolled at the close the day before expiry), VX2 = second month, or one contract (VXF24, VX-2024-01-10 for weeklies). Roll adjustment applies to VX and VX2.',
+    adjustModes: ['ratio', 'difference', 'none'], adjustDefault: 'ratio',
+    assetClasses: ['future'], example: 'VX',
+  },
   csv: {
     label: 'CSV file',
     intervals: [], // inferred from the data

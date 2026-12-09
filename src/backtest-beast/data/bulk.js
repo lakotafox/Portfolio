@@ -28,7 +28,7 @@ function rowsOf(raw, unadjusted) {
 }
 
 /** Yahoo daily bars (raw proxy body) as days. Drops the still-forming bar. */
-async function fetchYahoo(symbol, deps, now) {
+export async function fetchYahoo(symbol, deps, now) {
   const f = deps.fetch ?? globalThis.fetch;
   const res = await f(`/api/bars?symbol=${encodeURIComponent(symbol)}&interval=1d`);
   let body = null;

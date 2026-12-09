@@ -12,9 +12,14 @@
 // - Tiingo: <config>/tiingo.key, when present, is handed to the loaders as deps.tiingoKey (and globalThis.BB_TIINGO_KEY).
 // - Bulk store: <cache>/bulk (built by bulk/convert.ps1), when present, is handed to the loaders as deps.bulk
 //   (sources 'bulk' and 'futures-carver', S&P 500 point-in-time panels, bulk tickers in searchSymbols).
+// - Minute stores (CONTRACT 18): <cache>/minute (US stocks 1-minute, bulk/convert-minute.ps1) -> deps.minute,
+//   <cache>/forex-m1 (HistData, bulk/convert-forex.ps1) -> deps.forexM1, <cache>/vx (Cboe VIX futures,
+//   bulk/convert-vx.ps1) -> deps.vx. Their *.gz files are decompressed here, so the loaders always get text.
 
 import { join } from 'node:path';
 import { readFile, readdir, stat } from 'node:fs/promises';
+import { gunzip } from 'node:zlib';
+import { promisify } from 'node:util';
 import { createDiskIndexedDB, createFileStore } from './disk-idb.js';
 
 export const YAHOO_UA = 'Mozilla/5.0';
@@ -95,24 +100,32 @@ export function mergeTail(cached, tail, tol = 1e-6) {
  * @param {{ cacheDir:string, configDir:string, fetch?:Function, now?:()=>number, log?:(msg:string)=>void,
  *           yahooFreshMs?:{intraday:number, daily:number}, install?:boolean }} opts
  */
+const gunzipAsync = promisify(gunzip);
+
 /**
- * Read-only access to the bulk store folder for the shared loaders (data/bulk-store.js). Paths come from the store's
- * own index; anything that tries to leave the folder is refused.
+ * Read-only access to a store folder for the shared loaders (data/bulk-store.js, data/minute-store.js, data/cboe-vx.js).
+ * Paths come from the stores' own indexes; anything that tries to leave the folder is refused. `*.gz` files are
+ * decompressed (the minute stores keep one gzip CSV per symbol and year).
  * @returns {Promise<{dir:string, readText:(rel:string)=>Promise<string>}|null>} null when the store is not built
  */
-export async function openBulkDir(dir) {
+export async function openStoreDir(dir, label = 'store') {
   try { await stat(join(dir, 'manifest.json')); } catch { return null; }
   return {
     dir,
-    readText(rel) {
+    async readText(rel) {
       const parts = String(rel).split('/');
-      if (!rel || parts.some((p) => !p || p === '.' || p === '..' || /[\\:]/.test(p))) return Promise.reject(new Error(`bad bulk path ${rel}`));
-      return readFile(join(dir, ...parts), 'utf8');
+      if (!rel || parts.some((p) => !p || p === '.' || p === '..' || /[\\:]/.test(p))) throw new Error(`bad ${label} path ${rel}`);
+      const path = join(dir, ...parts);
+      if (!rel.endsWith('.gz')) return readFile(path, 'utf8');
+      return (await gunzipAsync(await readFile(path))).toString('utf8');
     },
   };
 }
 
-export async function createDataService({ cacheDir, configDir, bulkDir = join(cacheDir, 'bulk'), fetch: baseFetch = globalThis.fetch.bind(globalThis), now = () => Date.now(), log = () => {}, yahooFreshMs = { intraday: 5 * 60e3, daily: 30 * 60e3 }, install = true } = {}) {
+/** The bulk store folder (CONTRACT 17). */
+export const openBulkDir = (dir) => openStoreDir(dir, 'bulk');
+
+export async function createDataService({ cacheDir, configDir, bulkDir = join(cacheDir, 'bulk'), minuteDir = join(cacheDir, 'minute'), forexDir = join(cacheDir, 'forex-m1'), vxDir = join(cacheDir, 'vx'), fetch: baseFetch = globalThis.fetch.bind(globalThis), now = () => Date.now(), log = () => {}, yahooFreshMs = { intraday: 5 * 60e3, daily: 30 * 60e3 }, install = true } = {}) {
   const idb = createDiskIndexedDB(join(cacheDir, 'idb'));
   const yahooStore = createFileStore(join(cacheDir, 'yahoo'));
   const inflight = new Map();
@@ -209,16 +222,21 @@ export async function createDataService({ cacheDir, configDir, bulkDir = join(ca
 
   const bulk = await openBulkDir(bulkDir);
   if (bulk) log(`bulk store: ${bulkDir}`);
+  const [minute, forexM1, vx] = await Promise.all([openStoreDir(minuteDir, 'minute'), openStoreDir(forexDir, 'forex'), openStoreDir(vxDir, 'vx')]);
+  for (const [name, st] of [['minute', minute], ['forex-m1', forexM1], ['vx', vx]]) if (st) log(`${name} store: ${st.dir}`);
 
-  let dataMod = null, panelMod = null;
+  let dataMod = null, panelMod = null, storeBytes = null;
   const data = async () => (dataMod ||= await import('../src/backtest-beast/data/index.js'));
-  const deps = () => ({ fetch: bbFetch, ...(tiingoKey ? { tiingoKey } : {}), ...(bulk ? { bulk } : {}) });
+  const deps = () => ({ fetch: bbFetch, ...(tiingoKey ? { tiingoKey } : {}), ...(bulk ? { bulk } : {}), ...(minute ? { minute } : {}), ...(forexM1 ? { forexM1 } : {}), ...(vx ? { vx } : {}) });
 
   return {
     fetch: bbFetch,
     yahooBars,
     tiingo: !!tiingoKey,
     bulk: !!bulk,
+    minute: !!minute,
+    forexM1: !!forexM1,
+    vx: !!vx,
     deps,
     async loadBars(q, onProgress = () => {}) {
       if (!q || typeof q !== 'object') throw new Error('loadBars needs a query');
@@ -235,20 +253,40 @@ export async function createDataService({ cacheDir, configDir, bulkDir = join(ca
     async searchSymbols(q) {
       return (await data()).searchSymbols(q, deps());
     },
-    /** bytes on disk under the cache folder */
+    /** bytes on disk under the cache folder (the big read-only stores are measured once, from their manifests) */
     async cacheBytes() {
-      return dirBytes(cacheDir);
+      storeBytes ??= storeSizes([bulkDir, minuteDir, forexDir, vxDir]);
+      return (await dirBytes(cacheDir, 0, new Set([bulkDir, minuteDir, forexDir, vxDir].map((d) => join(d))))) + (await storeBytes);
     },
   };
 }
 
-/** Total size of the files under a directory (recursive; missing directory = 0). */
-export async function dirBytes(dir, depth = 0) {
+/**
+ * Sizes of the read-only stores: `bytes` from a store's manifest.json when the converter wrote it (the minute store has
+ * ~400,000 files: never walk it every minute), else one walk of the folder.
+ */
+export async function storeSizes(dirs) {
+  let total = 0;
+  for (const d of dirs) {
+    let m = null;
+    try {
+      const t = (await readFile(join(d, 'manifest.json'), 'utf8')).replace(/^\uFEFF/, '').trim();
+      m = JSON.parse(t.startsWith('{') && t.includes('\n{') ? t.split('\n')[0] : t); // pretty JSON (PowerShell) or JSON lines (DuckDB)
+    } catch { /* not built */ }
+    if (!m) continue;
+    total += Number.isFinite(m.bytes) ? m.bytes : await dirBytes(d);
+  }
+  return total;
+}
+
+/** Total size of the files under a directory (recursive; missing directory = 0; `skip` = folders left out). */
+export async function dirBytes(dir, depth = 0, skip = null) {
   if (depth > 6) return 0;
   let total = 0, entries;
   try { entries = await readdir(dir, { withFileTypes: true }); } catch { return 0; }
   for (const e of entries) {
     const p = join(dir, e.name);
+    if (skip && skip.has(p)) continue;
     if (e.isDirectory()) total += await dirBytes(p, depth + 1);
     else { try { total += (await stat(p)).size; } catch { /* raced with a rename */ } }
   }
