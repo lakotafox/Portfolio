@@ -1,0 +1,1 @@
+var e={watchPerMinute:1,welcome:10,dailyFirstTuneIn:10,channelLive:300,beatIntervalMs:6e4,firstBeatMs:15e3,minBeatGapSeconds:20,maxCreditPerBeatSeconds:90,timeZone:`America/Denver`,leaderboardSize:20},t=`3 to 20 letters, numbers or underscores`;export{t as n,e as t};
